@@ -1,0 +1,1 @@
+import{_ as o,o as t,c,ag as r}from"./chunks/framework.CASHnnQm.js";const u=JSON.parse('{"title":"torch-pyodide-docs","description":"","frontmatter":{},"headers":[],"relativePath":"README.md","filePath":"README.md"}'),a={name:"README.md"};function d(s,e,i,n,h,l){return t(),c("div",null,[...e[0]||(e[0]=[r("",8)])])}const y=o(a,[["render",d]]);export{u as __pageData,y as default};
