@@ -1,0 +1,12 @@
+import { Tensor } from '../tensor';
+import { ArgumentType } from '../functions/base';
+export declare const relu: (a: Tensor | number) => Tensor;
+export declare const sigmoid: (a: Tensor | number) => Tensor;
+export declare const tanh: (a: Tensor | number) => Tensor;
+export declare const leaky_relu: (...args: ArgumentType[]) => Tensor;
+export declare const conv1d: (...args: ArgumentType[]) => Tensor;
+export declare const conv2d: (...args: ArgumentType[]) => Tensor;
+export declare const conv3d: (...args: ArgumentType[]) => Tensor;
+export declare const cross_entropy: (...args: ArgumentType[]) => Tensor;
+export declare const nll_loss: (...args: ArgumentType[]) => Tensor;
+export declare const max_pool2d: (...args: ArgumentType[]) => Tensor;

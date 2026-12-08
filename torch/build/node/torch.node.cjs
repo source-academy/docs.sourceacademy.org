@@ -1,0 +1,3407 @@
+"use strict";
+Object.defineProperty(exports, Symbol.toStringTag, { value: "Module" });
+function _broadcast_shape(a_shape, b_shape) {
+  const result_length = Math.max(a_shape.length, b_shape.length);
+  const padded_a_shape = [...Array(result_length - a_shape.length).fill(1), ...a_shape];
+  const padded_b_shape = [...Array(result_length - b_shape.length).fill(1), ...b_shape];
+  const result_shape = [];
+  for (let i = 0; i < result_length; i++) {
+    if (padded_a_shape[i] !== padded_b_shape[i] && padded_a_shape[i] !== 1 && padded_b_shape[i] !== 1) {
+      throw new Error(`Shape mismatch: ${a_shape} and ${b_shape}`);
+    }
+    result_shape.push(Math.max(padded_a_shape[i], padded_b_shape[i]));
+  }
+  return result_shape;
+}
+function _unbroadcast(result_shape, original_shape, result) {
+  const this_shape = _pad_shape(original_shape, result_shape);
+  const unbroadcasted_result = new Array(original_shape.reduce((acc, cur) => acc * cur, 1)).fill(0);
+  for (let i = 0; i < result.length; i++) {
+    unbroadcasted_result[_get_original_index(this_shape, result_shape, i)] += result[i];
+  }
+  return unbroadcasted_result;
+}
+function _pad_shape(shape, broadcast_shape) {
+  if (shape.length >= broadcast_shape.length) {
+    return shape;
+  }
+  return [...Array(broadcast_shape.length - shape.length).fill(1), ...shape];
+}
+function _get_original_index(original_shape, new_shape, index2) {
+  let original_index = 0;
+  let cur_stride = 1;
+  let temp_index = index2;
+  for (let i = original_shape.length - 1; i >= 0; i--) {
+    if (original_shape[i] > 1) {
+      const dim_index = temp_index % new_shape[i];
+      original_index = original_index + dim_index * cur_stride;
+    }
+    cur_stride *= original_shape[i];
+    temp_index = Math.floor(temp_index / new_shape[i]);
+  }
+  return original_index;
+}
+let globalId = 0;
+const getNextId = () => {
+  return globalId++;
+};
+const eventBus = new EventTarget();
+const events = {
+  TENSOR_BEFORE_BACKWARD: "tensor.beforeBackward",
+  TENSOR_AFTER_BACKWARD: "tensor.afterBackward",
+  OPERATION_BEFORE_FORWARD: "operation.beforeForward",
+  OPERATION_AFTER_FORWARD: "operation.afterForward",
+  OPERATION_BEFORE_BACKWARD: "operation.beforeBackward",
+  OPERATION_AFTER_BACKWARD: "operation.afterBackward",
+  OPERATION_BEFORE_ACCUMULATE_GRAD: "operation.beforeAccumulateGrad",
+  OPERATION_AFTER_ACCUMULATE_GRAD: "operation.afterAccumulateGrad"
+};
+function _numel(shape) {
+  return shape.reduce((a, b) => a * b, 1);
+}
+function _get_shape_from_args(args) {
+  if (Array.isArray(args[0])) {
+    return args[0];
+  }
+  return args;
+}
+let _rng = () => Math.random();
+function getRng() {
+  return _rng;
+}
+function manual_seed(seed2) {
+  seed2 = seed2 >>> 0;
+  _rng = mulberry32(seed2);
+  return seed2;
+}
+function seed() {
+  const s = Math.random() * 4294967295 >>> 0;
+  _rng = mulberry32(s);
+  return s;
+}
+function mulberry32(seed2) {
+  return function() {
+    let t = seed2 += 1831565813;
+    t = Math.imul(t ^ t >>> 15, t | 1);
+    t ^= t + Math.imul(t ^ t >>> 7, t | 61);
+    return ((t ^ t >>> 14) >>> 0) / 4294967296;
+  };
+}
+function uniformDist(min2 = 0, max2 = 1) {
+  return () => min2 + getRng()() * (max2 - min2);
+}
+function normalDist(mean2 = 0, std = 1) {
+  return function() {
+    const u = 1 - getRng()();
+    const v = getRng()();
+    const z = Math.sqrt(-2 * Math.log(u)) * Math.cos(2 * Math.PI * v);
+    return z * std + mean2;
+  };
+}
+function randn(...args) {
+  const shape = _get_shape_from_args(args);
+  const tensor2 = new Tensor(Array.from({ length: _numel(shape) }, normalDist()));
+  tensor2.shape = shape;
+  return tensor2;
+}
+function rand(...args) {
+  const shape = _get_shape_from_args(args);
+  const tensor2 = new Tensor(Array.from({ length: _numel(shape) }, uniformDist()));
+  tensor2.shape = shape;
+  return tensor2;
+}
+function randint(low, high, shape) {
+  const tensor2 = new Tensor(
+    Array.from({ length: _numel(shape) }, () => Math.floor(uniformDist(low, high)()))
+  );
+  tensor2.shape = shape;
+  return tensor2;
+}
+function randperm(n) {
+  const arr = Array.from({ length: n }, (_, i) => i);
+  for (let i = 0; i < n; i++) {
+    const j = Math.floor(uniformDist()() * (n - i)) + i;
+    [arr[i], arr[j]] = [arr[j], arr[i]];
+  }
+  const tensor2 = new Tensor(arr);
+  return tensor2;
+}
+function rand_like(input) {
+  return rand(input.shape);
+}
+function randn_like(input) {
+  return randn(input.shape);
+}
+function randint_like(input, low, high) {
+  return randint(low, high, input.shape);
+}
+function tensor(data, requires_grad = false) {
+  return new Tensor(data, { requires_grad });
+}
+function full(shape, fill_value) {
+  const t = new Tensor(Array(_numel(shape)).fill(fill_value));
+  t.shape = shape;
+  return t;
+}
+function zeros(...args) {
+  return full(_get_shape_from_args(args), 0);
+}
+function ones(...args) {
+  return full(_get_shape_from_args(args), 1);
+}
+function empty(...args) {
+  return full(_get_shape_from_args(args), 0);
+}
+function full_like(input, fill_value) {
+  return full(input.shape, fill_value);
+}
+function zeros_like(input) {
+  return full(input.shape, 0);
+}
+function ones_like(input) {
+  return full(input.shape, 1);
+}
+function empty_like(input) {
+  return full(input.shape, 0);
+}
+function linspace(start, end, steps) {
+  const data = [];
+  const step = (end - start) / (steps - 1);
+  for (let i = 0; i < steps - 1; i++) {
+    data.push(start + i * step);
+  }
+  data.push(end);
+  return new Tensor(data);
+}
+function arange(start, end = void 0, step = 1) {
+  const data = [];
+  if (end === void 0) {
+    end = start;
+    start = 0;
+  }
+  if (step === 0) {
+    throw new Error("step must be nonzero");
+  }
+  if (Math.sign(end - start) !== Math.sign(step)) {
+    throw new Error("upper bound and lower bound inconsistent with step sign");
+  }
+  for (let i = start; i < end; i += step) {
+    data.push(i);
+  }
+  return new Tensor(data);
+}
+let _grad_enabled = true;
+function is_grad_enabled() {
+  return _grad_enabled;
+}
+function enable_no_grad() {
+  const prev = _grad_enabled;
+  _grad_enabled = false;
+  return prev;
+}
+function disable_no_grad(prev) {
+  _grad_enabled = prev;
+}
+function no_grad(fn) {
+  const prev = enable_no_grad();
+  try {
+    return fn();
+  } finally {
+    disable_no_grad(prev);
+  }
+}
+function resultRequiresGrad(...args) {
+  if (!is_grad_enabled()) return false;
+  for (const arg of args) {
+    if (arg instanceof Tensor && arg.requires_grad) {
+      return true;
+    }
+  }
+  return false;
+}
+class TorchFunction {
+  id = getNextId();
+  opName = "";
+  next_functions = [];
+  saved_tensors = [];
+  _retained_tensors = [];
+  forward(...args) {
+    const requires_grad = resultRequiresGrad(...args);
+    eventBus.dispatchEvent(
+      new CustomEvent(events.OPERATION_BEFORE_FORWARD, {
+        detail: {
+          operation: this,
+          requires_grad,
+          args
+        }
+      })
+    );
+    const result = this._forward(...args);
+    eventBus.dispatchEvent(
+      new CustomEvent(events.OPERATION_AFTER_FORWARD, {
+        detail: {
+          operation: this,
+          requires_grad,
+          args,
+          result
+        }
+      })
+    );
+    return result;
+  }
+  backward(dz) {
+    eventBus.dispatchEvent(
+      new CustomEvent(events.OPERATION_BEFORE_BACKWARD, { detail: { operation: this, dz } })
+    );
+    for (const x of this._retained_tensors) {
+      if (!x.grad) {
+        x.grad = new Tensor(new Array(x.dataLength()).fill(0));
+      }
+      x.grad = x.grad.add(dz);
+    }
+    this._backward(dz);
+    eventBus.dispatchEvent(
+      new CustomEvent(events.OPERATION_AFTER_BACKWARD, { detail: { operation: this, dz } })
+    );
+  }
+}
+class NullOp extends TorchFunction {
+  _forward(..._args) {
+    throw new Error("NullOp should not be called");
+  }
+  _backward(_dz) {
+    return;
+  }
+}
+const nullOp = new NullOp();
+class UnaryFunction extends TorchFunction {
+}
+class BinaryFunction extends TorchFunction {
+}
+class AccumulateGrad extends UnaryFunction {
+  variable;
+  _forward(variable) {
+    this.variable = variable;
+    return variable;
+  }
+  _backward(dz) {
+    if (!this.variable.grad) {
+      this.variable.grad = zeros_like(this.variable);
+    }
+    eventBus.dispatchEvent(
+      new CustomEvent(events.OPERATION_BEFORE_ACCUMULATE_GRAD, { detail: { operation: this, dz } })
+    );
+    if (typeof dz === "number") {
+      this.variable.grad = this.variable.grad.add(dz);
+    } else {
+      const unbroadcasted_dz = _unbroadcast(dz.shape, this.variable.shape, dz.data);
+      this.variable.grad = this.variable.grad.add(
+        new Tensor(unbroadcasted_dz, {}, { shape: this.variable.shape })
+      );
+    }
+    eventBus.dispatchEvent(
+      new CustomEvent(events.OPERATION_AFTER_ACCUMULATE_GRAD, { detail: { operation: this, dz } })
+    );
+  }
+}
+const operations = /* @__PURE__ */ new Map();
+const operations_cache = /* @__PURE__ */ new Map();
+function registerOperation(name, func) {
+  operations.set(name, func);
+}
+function getOperation(name) {
+  const func = operations.get(name);
+  if (!func) {
+    throw new Error(`Operation '${name}' is not registered.`);
+  }
+  return func;
+}
+function getOperationCache(name) {
+  const operation = operations_cache.get(name);
+  if (!operation) {
+    const op = new (getOperation(name))();
+    op.opName = name;
+    operations_cache.set(name, op);
+    return op;
+  }
+  return operation;
+}
+function createOperation(name) {
+  const op = new (getOperation(name))();
+  op.opName = name;
+  return op;
+}
+function _get_shape(data) {
+  if (ArrayBuffer.isView(data)) {
+    return [data.length];
+  }
+  const shape = [];
+  while (Array.isArray(data)) {
+    shape.push(data.length);
+    data = data[0];
+  }
+  return shape;
+}
+function _assert_shape(data, shape) {
+  if (Array.isArray(data)) {
+    if (data.length !== shape[0]) {
+      throw new Error(
+        `Shape mismatch at dim ${shape.length}: expected ${shape[0]}, got ${data.length}`
+      );
+    }
+    for (let i = 0; i < data.length; i++) {
+      _assert_shape(data[i], shape.slice(1));
+    }
+  } else if (ArrayBuffer.isView(data)) {
+    if (shape.length !== 1) {
+      throw new Error(`Shape mismatch at dim ${shape.length}: expected 1D, got ${shape}`);
+    }
+    if (data.length !== shape[0]) {
+      throw new Error(
+        `Shape mismatch at dim ${shape.length}: expected ${shape[0]}, got ${data.length}`
+      );
+    }
+  } else {
+    if (shape.length !== 0) {
+      throw new Error(`Shape mismatch at dim ${shape.length}: expected scalar, got ${data}`);
+    }
+  }
+}
+function _get_and_assert_shape(data) {
+  const shape = _get_shape(data);
+  _assert_shape(data, shape);
+  return shape;
+}
+function _flatten(data) {
+  if (Array.isArray(data)) {
+    return data.flatMap((item) => _flatten(item));
+  } else if (ArrayBuffer.isView(data)) {
+    return Array.from(data);
+  } else {
+    return [data];
+  }
+}
+class TensorStorage {
+  constructor(data) {
+    this.data = data;
+  }
+  data;
+}
+class Tensor {
+  // Auto-generated ID
+  id = getNextId();
+  // Optional user-defined name
+  name = null;
+  // Shared backing storage and offset into it.
+  // Views share the same TensorStorage but differ in _offset and shape.
+  _storage = new TensorStorage([]);
+  _offset = 0;
+  /**
+   * Returns the flat, contiguous data for this tensor.
+   *
+   * Fast path (non-view): returns the storage array directly — no allocation.
+   * View path: materialises a contiguous slice — one allocation per call,
+   * so callers inside tight loops should cache the result: `const d = t.data`.
+   */
+  get data() {
+    const n = this.dataLength();
+    if (this._offset === 0 && this._storage.data.length === n) {
+      return this._storage.data;
+    }
+    return this._storage.data.slice(this._offset, this._offset + n);
+  }
+  /**
+   * Sets the tensor's data.
+   *
+   * Non-view (offset=0, storage covers exactly this tensor's numel):
+   *   replaces the shared storage's data array in-place — all other views
+   *   sharing the same TensorStorage immediately see the new values.
+   *
+   * View (offset≠0 or storage is larger than this tensor):
+   *   copies `values` element-by-element into the shared storage at the
+   *   correct offset — the original tensor and sibling views are updated.
+   */
+  set data(values) {
+    const n = values.length;
+    if (this._offset === 0 && this._storage.data.length === n) {
+      this._storage.data = values;
+    } else {
+      for (let i = 0; i < n; i++) {
+        this._storage.data[this._offset + i] = values[i];
+      }
+    }
+  }
+  shape;
+  grad_fn = null;
+  grad = null;
+  requires_grad;
+  constructor(data, options = {}, internal_options = {}) {
+    if (internal_options._storage !== void 0) {
+      this._storage = internal_options._storage;
+      this._offset = internal_options._offset ?? 0;
+      this.shape = internal_options.shape ?? [];
+    } else {
+      this._storage = new TensorStorage(_flatten(data));
+      this._offset = 0;
+      this.shape = internal_options.shape ?? _get_and_assert_shape(data);
+    }
+    this.requires_grad = options.requires_grad ?? false;
+    if (options.name) {
+      this.name = options.name;
+    }
+    this.grad_fn = internal_options.operation ?? null;
+    if (this.requires_grad && !this.grad_fn) {
+      const acc = new AccumulateGrad();
+      acc.variable = this;
+      this.grad_fn = acc;
+    }
+  }
+  size(dim) {
+    if (dim !== void 0) {
+      if (dim < 0) {
+        dim += this.shape.length;
+      }
+      if (dim < 0 || dim >= this.shape.length) {
+        throw new Error(
+          `Dimension out of range (expected to be in range of [${-this.shape.length}, ${this.shape.length - 1}], but got ${dim})`
+        );
+      }
+      return this.shape[dim];
+    }
+    return this.shape;
+  }
+  toArray_() {
+    return;
+  }
+  toFlatArray() {
+    return this.data;
+  }
+  toArray() {
+    if (this.shape.length === 0) {
+      return this.data[0];
+    }
+    let flatIndex = 0;
+    const flatData = this.data;
+    const buildDimension = (currentDim) => {
+      const size = this.shape[currentDim];
+      const result = new Array(size);
+      const isLastDimension = currentDim === this.shape.length - 1;
+      for (let i = 0; i < size; i++) {
+        if (isLastDimension) {
+          result[i] = flatData[flatIndex++];
+        } else {
+          result[i] = buildDimension(currentDim + 1);
+        }
+      }
+      return result;
+    };
+    return buildDimension(0);
+  }
+  toString() {
+    let extra = "";
+    if (this.name) {
+      extra += `, name="${this.name}"`;
+    }
+    if (this.dataLength() == 0 && this.shape.length > 0) {
+      extra += `, size=(${this.shape.join(", ")})`;
+    }
+    if (this.requires_grad) {
+      extra += ", requires_grad=True";
+    }
+    function formatNum(val) {
+      return String(Math.round(val * 1e4) / 1e4);
+    }
+    function formatArray(val) {
+      if (Array.isArray(val)) {
+        return "[" + val.map(formatArray).join(", ") + "]";
+      }
+      if (typeof val === "number") {
+        return formatNum(val);
+      }
+      return String(val);
+    }
+    return `tensor(${formatArray(this.toArray())}${extra})`;
+  }
+  dataLength() {
+    if (this.shape.length === 0) return 1;
+    return this.shape.reduce((a, b) => a * b, 1);
+  }
+  _executeUnaryOp(opName) {
+    const operation = resultRequiresGrad(this) ? createOperation(opName) : getOperationCache(opName);
+    return operation.forward(this);
+  }
+  _executeBinaryOp(opName, other) {
+    if (typeof other == "number") {
+      other = new Tensor(other);
+    }
+    const operation = resultRequiresGrad(this, other) ? createOperation(opName) : getOperationCache(opName);
+    return operation.forward(this, other);
+  }
+  _executeOpRaw(opName, ...args) {
+    const operation = createOperation(opName);
+    return operation.forward(this, ...args);
+  }
+  item() {
+    if (this.dataLength() !== 1) {
+      throw new Error("Tensor.item() is only valid for scalars");
+    }
+    return this.data[0];
+  }
+  detach() {
+    return new Tensor(this.data, { requires_grad: false }, { shape: this.shape });
+  }
+  detach_() {
+    this.requires_grad = false;
+    this.grad = null;
+    this.grad_fn = null;
+  }
+  zero_() {
+    this.data = Array(this.dataLength()).fill(0);
+  }
+  is_retain_grad = false;
+  retain_grad() {
+    if (this.grad_fn instanceof AccumulateGrad) return;
+    if (this.is_retain_grad) return;
+    this.is_retain_grad = true;
+    this.grad_fn._retained_tensors.push(this);
+  }
+  backward(grad) {
+    if (!this.requires_grad) {
+      return;
+    }
+    if (!grad) {
+      if (this.dataLength() !== 1) {
+        throw new Error("Gradient is required for non-scalar tensors");
+      }
+      grad = new Tensor(1);
+    } else {
+      grad.toArray_();
+    }
+    if (this.grad_fn) {
+      eventBus.dispatchEvent(
+        new CustomEvent(events.TENSOR_BEFORE_BACKWARD, { detail: { tensor: this } })
+      );
+      this.grad_fn.backward(grad);
+      eventBus.dispatchEvent(
+        new CustomEvent(events.TENSOR_AFTER_BACKWARD, { detail: { tensor: this } })
+      );
+    }
+  }
+  /**
+   * Returns a view of this tensor along dimension 0.
+   *
+   * The returned tensor shares the same underlying TensorStorage — mutations
+   * to either tensor (via zero_(), the data setter, or the optimizer) are
+   * immediately visible in the other.
+   *
+   * Supports negative indices (e.g. index(-1) is the last row).
+   *
+   * Note: the view does not carry a grad_fn; autograd does not propagate
+   * through index() at this time.
+   */
+  index(i) {
+    if (this.shape.length === 0) {
+      throw new Error("Cannot index a scalar tensor");
+    }
+    if (i < 0) {
+      i += this.shape[0];
+    }
+    if (i < 0 || i >= this.shape[0]) {
+      throw new Error(
+        `Index ${i} out of bounds for dimension 0 with size ${this.shape[0]}`
+      );
+    }
+    const newShape = this.shape.slice(1);
+    const rowSize = newShape.length === 0 ? 1 : newShape.reduce((a, b) => a * b, 1);
+    const newOffset = this._offset + i * rowSize;
+    return new Tensor([], {}, { shape: newShape, _storage: this._storage, _offset: newOffset });
+  }
+  // operations
+  // binary pointwise
+  add(other) {
+    return this._executeBinaryOp("add", other);
+  }
+  sub(other) {
+    return this._executeBinaryOp("sub", other);
+  }
+  mul(other) {
+    return this._executeBinaryOp("mul", other);
+  }
+  div(other) {
+    return this._executeBinaryOp("div", other);
+  }
+  pow(other) {
+    if (typeof other == "number" && other % 1 === 0) {
+      return this._executeOpRaw("powint", other);
+    }
+    return this._executeBinaryOp("pow", other);
+  }
+  fmod(other) {
+    return this._executeBinaryOp("fmod", other);
+  }
+  maximum(other) {
+    return this._executeBinaryOp("maximum", other);
+  }
+  minimum(other) {
+    return this._executeBinaryOp("minimum", other);
+  }
+  // unary pointwise
+  log() {
+    return this._executeUnaryOp("log");
+  }
+  sqrt() {
+    return this._executeUnaryOp("sqrt");
+  }
+  exp() {
+    return this._executeUnaryOp("exp");
+  }
+  square() {
+    return this._executeUnaryOp("square");
+  }
+  abs() {
+    return this._executeUnaryOp("abs");
+  }
+  sign() {
+    return this._executeUnaryOp("sign");
+  }
+  neg() {
+    return this._executeUnaryOp("neg");
+  }
+  reciprocal() {
+    return this._executeUnaryOp("reciprocal");
+  }
+  nan_to_num() {
+    return this._executeUnaryOp("nan_to_num");
+  }
+  reshape(shape) {
+    return this._executeOpRaw("reshape", shape);
+  }
+  flatten(start_dim = 0, end_dim = -1) {
+    return this._executeOpRaw("flatten", start_dim, end_dim);
+  }
+  squeeze(dim) {
+    return this._executeOpRaw("squeeze", dim);
+  }
+  unsqueeze(dim) {
+    return this._executeOpRaw("unsqueeze", dim);
+  }
+  expand(sizes) {
+    return this._executeOpRaw("expand", sizes);
+  }
+  // trigonometric
+  sin() {
+    return this._executeUnaryOp("sin");
+  }
+  cos() {
+    return this._executeUnaryOp("cos");
+  }
+  tan() {
+    return this._executeUnaryOp("tan");
+  }
+  // reduction
+  sum(dim, keepdim = false) {
+    return this._executeOpRaw("sum", dim, keepdim);
+  }
+  mean(dim, keepdim = false) {
+    return this._executeOpRaw("mean", dim, keepdim);
+  }
+  max(dim, keepdim = false) {
+    return this._executeOpRaw("max", dim, keepdim);
+  }
+  min(dim, keepdim = false) {
+    return this._executeOpRaw("min", dim, keepdim);
+  }
+  // linalg
+  transpose(dim0, dim1) {
+    return this._executeOpRaw("transpose", dim0, dim1);
+  }
+  matmul(other) {
+    return this._executeBinaryOp("matmul", other);
+  }
+  // comparison
+  lt(other) {
+    return this._executeBinaryOp("lt", other);
+  }
+  gt(other) {
+    return this._executeBinaryOp("gt", other);
+  }
+  le(other) {
+    return this._executeBinaryOp("le", other);
+  }
+  ge(other) {
+    return this._executeBinaryOp("ge", other);
+  }
+  eq(other) {
+    return this._executeBinaryOp("eq", other);
+  }
+  ne(other) {
+    return this._executeBinaryOp("ne", other);
+  }
+  allclose(other, rtol = 1e-5, atol = 1e-8, equal_nan = false) {
+    const thisData = this.data;
+    const otherData = other.data;
+    if (thisData.length !== otherData.length) return false;
+    for (let i = 0; i < thisData.length; i++) {
+      const av = thisData[i], bv = otherData[i];
+      if (equal_nan && isNaN(av) && isNaN(bv)) continue;
+      if (isNaN(av) || isNaN(bv)) return false;
+      if (Math.abs(av - bv) > atol + rtol * Math.abs(bv)) return false;
+    }
+    return true;
+  }
+  numel() {
+    return this.dataLength();
+  }
+  // other
+  sigmoid() {
+    return this._executeUnaryOp("sigmoid");
+  }
+  tanh() {
+    return this._executeUnaryOp("tanh");
+  }
+  relu() {
+    return this._executeUnaryOp("relu");
+  }
+  softmax(dim) {
+    return this._executeOpRaw("softmax", dim);
+  }
+  clamp(min2, max2) {
+    return this._executeOpRaw("clamp", min2, max2);
+  }
+  cat(tensors, dim = 0) {
+    const others = Array.isArray(tensors) ? tensors : [tensors];
+    return createOperation("cat").forward([this, ...others], dim);
+  }
+  concatenate(tensors, dim = 0) {
+    return this.cat(tensors, dim);
+  }
+  concat(tensors, dim = 0) {
+    return this.cat(tensors, dim);
+  }
+}
+function _truncate_nested(data) {
+  if (typeof data === "number") return Math.trunc(data);
+  if (Array.isArray(data)) return data.map(_truncate_nested);
+  const out = new Float64Array(data.length);
+  for (let i = 0; i < out.length; i++) out[i] = Math.trunc(data[i]);
+  return out;
+}
+class FloatTensor extends Tensor {
+  constructor(data, options = {}) {
+    super(data, options);
+  }
+}
+class LongTensor extends Tensor {
+  constructor(data, options = {}) {
+    super(_truncate_nested(data), options);
+  }
+}
+function generate_function$1(opname) {
+  return (...args) => {
+    const operation = createOperation(opname);
+    return operation.forward(...args);
+  };
+}
+function generate_unary_function$1(opname) {
+  return (a) => {
+    if (typeof a == "number") {
+      a = new Tensor(a);
+    }
+    const operation = createOperation(opname);
+    return operation.forward(a);
+  };
+}
+function generate_binary_function(opname) {
+  return (a, b) => {
+    if (typeof a == "number") {
+      a = new Tensor(a);
+    }
+    if (typeof b == "number") {
+      b = new Tensor(b);
+    }
+    const operation = createOperation(opname);
+    return operation.forward(a, b);
+  };
+}
+const __left_index__ = generate_binary_function("__left_index__");
+const __right_index__ = generate_binary_function("__right_index__");
+const add = generate_binary_function("add");
+const sub = generate_binary_function("sub");
+const mul = generate_binary_function("mul");
+const div = generate_binary_function("div");
+const pow = generate_binary_function("pow");
+const fmod = generate_binary_function("fmod");
+const maximum = generate_binary_function("maximum");
+const minimum = generate_binary_function("minimum");
+const log = generate_unary_function$1("log");
+const sqrt = generate_unary_function$1("sqrt");
+const exp = generate_unary_function$1("exp");
+const square = generate_unary_function$1("square");
+const abs = generate_unary_function$1("abs");
+const sign = generate_unary_function$1("sign");
+const neg = generate_unary_function$1("neg");
+const reciprocal = generate_unary_function$1("reciprocal");
+const nan_to_num = generate_unary_function$1("nan_to_num");
+const reshape = generate_function$1("reshape");
+const squeeze = generate_function$1("squeeze");
+const unsqueeze = generate_function$1("unsqueeze");
+const expand = generate_function$1("expand");
+const sin = generate_unary_function$1("sin");
+const cos = generate_unary_function$1("cos");
+const tan = generate_unary_function$1("tan");
+const sum = generate_function$1("sum");
+const mean = generate_function$1("mean");
+const min = generate_function$1("min");
+const max = generate_function$1("max");
+const transpose = generate_function$1("transpose");
+const matmul = generate_binary_function("matmul");
+const lt = generate_binary_function("lt");
+const gt = generate_binary_function("gt");
+const le = generate_binary_function("le");
+const ge = generate_binary_function("ge");
+const eq = generate_binary_function("eq");
+const ne = generate_binary_function("ne");
+function allclose(a, b, rtol = 1e-5, atol = 1e-8, equal_nan = false) {
+  return a.allclose(b, rtol, atol, equal_nan);
+}
+function numel(a) {
+  return a.dataLength();
+}
+function flatten(input, start_dim = 0, end_dim = -1) {
+  return input.flatten(start_dim, end_dim);
+}
+function cat(tensors, dim = 0) {
+  const operation = createOperation("cat");
+  return operation.forward(tensors, dim);
+}
+const concatenate = cat;
+const concat = cat;
+function softmax(input, dim) {
+  const operation = createOperation("softmax");
+  return operation.forward(input, dim);
+}
+function clamp(input, min2, max2) {
+  const operation = createOperation("clamp");
+  return operation.forward(input, min2, max2);
+}
+const clip = clamp;
+function stack(tensors, dim = 0) {
+  return cat(tensors.map((t) => t.unsqueeze(dim)), dim);
+}
+function _get_strides(shape) {
+  const strides = new Array(shape.length).fill(1);
+  for (let i = shape.length - 2; i >= 0; i--) {
+    strides[i] = strides[i + 1] * shape[i + 1];
+  }
+  return strides;
+}
+function _unravel_index(index2, strides) {
+  return strides.map((stride) => {
+    const coord = Math.floor(index2 / stride);
+    index2 %= stride;
+    return coord;
+  });
+}
+function _ravel_index(coords, strides) {
+  return coords.reduce((acc, coord, i) => acc + coord * strides[i], 0);
+}
+function _get_reduction_shape(shape, dim, keepdim = false) {
+  if (dim === void 0) return keepdim ? shape.map(() => 1) : [];
+  const dims = Array.isArray(dim) ? dim : [dim];
+  const normalized_dims = dims.map((d) => d < 0 ? d + shape.length : d);
+  if (keepdim) {
+    return shape.map((s, i) => normalized_dims.includes(i) ? 1 : s);
+  } else {
+    return shape.filter((_, i) => !normalized_dims.includes(i));
+  }
+}
+function BinaryFunctionMixin(operation, backward_operations, opName = null) {
+  const kernel = (a, as, b, bs, bcs, output_size) => {
+    const res = Array(output_size);
+    for (let x = 0; x < output_size; x++) {
+      const a_index = _get_original_index(as, bcs, x);
+      const b_index = _get_original_index(bs, bcs, x);
+      res[x] = operation(a, b, a_index, b_index);
+    }
+    return res;
+  };
+  const forward_tensor = (a, b, operation2 = null) => {
+    const broadcast_shape = _broadcast_shape(a.shape, b.shape);
+    const padded_a_shape = _pad_shape(a.shape, broadcast_shape);
+    const padded_b_shape = _pad_shape(b.shape, broadcast_shape);
+    const output_size = broadcast_shape.reduce((acc, val) => acc * val, 1);
+    return new Tensor(
+      kernel(
+        a.data,
+        padded_a_shape,
+        b.data,
+        padded_b_shape,
+        broadcast_shape,
+        output_size
+      ),
+      { requires_grad: resultRequiresGrad(a, b) },
+      { operation: operation2, shape: broadcast_shape }
+    );
+  };
+  const result = {
+    [opName]: class extends BinaryFunction {
+      _forward(a, b) {
+        const rg = resultRequiresGrad(a, b);
+        if (rg) {
+          this.saved_tensors = [a, b];
+        }
+        this.next_functions.push(a.grad_fn ? a.grad_fn : nullOp);
+        this.next_functions.push(b.grad_fn ? b.grad_fn : nullOp);
+        return forward_tensor(a, b, rg ? this : null);
+      }
+      _backward(dz) {
+        const [a, b] = this.saved_tensors;
+        const [aFn, bFn] = this.next_functions;
+        backward_operations(a, b, aFn, bFn, dz);
+      }
+    }
+  }[opName];
+  if (opName) {
+    registerOperation(opName, result);
+  }
+  return result;
+}
+function UnaryFunctionMixin(operation, backward_operations, opName = null) {
+  const kernel = (a, output_size) => {
+    const res = Array(output_size);
+    for (let x = 0; x < output_size; x++) {
+      res[x] = operation(a, x);
+    }
+    return res;
+  };
+  const forward_tensor = (a, operation2 = null) => {
+    const output_size = a.dataLength();
+    return new Tensor(
+      kernel(a.data, output_size),
+      { requires_grad: resultRequiresGrad(a) },
+      { operation: operation2, shape: a.shape }
+    );
+  };
+  const result = {
+    [opName]: class extends UnaryFunction {
+      _forward(a) {
+        const rg = resultRequiresGrad(a);
+        if (rg) {
+          this.saved_tensors = [a];
+        }
+        this.next_functions.push(a.grad_fn ? a.grad_fn : nullOp);
+        return forward_tensor(a, rg ? this : null);
+      }
+      _backward(dz) {
+        const [a] = this.saved_tensors;
+        const [aFn] = this.next_functions;
+        backward_operations(a, aFn, dz);
+      }
+    }
+  }[opName];
+  if (opName) {
+    registerOperation(opName, result);
+  }
+  return result;
+}
+function ReductionFunctionMixin(init_val, reduce_op, backward_operations, opName = null, finalize_op) {
+  const result = {
+    [opName]: class extends TorchFunction {
+      dim;
+      keepdim;
+      _forward(a, dim, keepdim = false) {
+        this.dim = dim;
+        this.keepdim = keepdim;
+        const rg = resultRequiresGrad(a);
+        if (rg) {
+          this.saved_tensors = [a];
+        }
+        this.next_functions.push(a.grad_fn ? a.grad_fn : nullOp);
+        const out_shape = _get_reduction_shape(a.shape, dim, keepdim);
+        const out_size = out_shape.reduce((acc, val) => acc * val, 1);
+        const res_data = new Array(out_size).fill(init_val);
+        const counts = new Array(out_size).fill(0);
+        const in_strides = _get_strides(a.shape);
+        const out_strides = _get_strides(out_shape);
+        const dims = dim === void 0 ? [] : Array.isArray(dim) ? dim : [dim];
+        const normalized_dims = dims.map((d) => d < 0 ? d + a.shape.length : d);
+        const is_full_reduce = dim === void 0;
+        const aData = a.data;
+        for (let i = 0; i < aData.length; i++) {
+          const in_coords = _unravel_index(i, in_strides);
+          let out_coords;
+          if (is_full_reduce) {
+            out_coords = keepdim ? in_coords.map(() => 0) : [];
+          } else {
+            out_coords = [];
+            for (let j = 0; j < a.shape.length; j++) {
+              if (normalized_dims.includes(j)) {
+                if (keepdim) out_coords.push(0);
+              } else {
+                out_coords.push(in_coords[j]);
+              }
+            }
+          }
+          const out_idx = _ravel_index(out_coords, out_strides);
+          res_data[out_idx] = reduce_op(res_data[out_idx], aData[i]);
+          counts[out_idx]++;
+        }
+        if (finalize_op) {
+          for (let i = 0; i < out_size; i++) {
+            res_data[i] = finalize_op(res_data[i], counts[i]);
+          }
+        }
+        return new Tensor(
+          res_data,
+          { requires_grad: rg },
+          { operation: rg ? this : null, shape: out_shape }
+        );
+      }
+      _backward(dz) {
+        const [a] = this.saved_tensors;
+        const [aFn] = this.next_functions;
+        let restored_dz = dz;
+        const target_shape = _get_reduction_shape(a.shape, this.dim, true);
+        if (dz.shape.length !== target_shape.length) {
+          restored_dz = dz.reshape(target_shape);
+        }
+        const expanded_dz = restored_dz.expand(a.shape);
+        const grad_a = backward_operations(a, expanded_dz, this.dim, this.keepdim);
+        aFn.backward(grad_a);
+      }
+    }
+  }[opName];
+  if (opName) {
+    registerOperation(opName, result);
+  }
+  return result;
+}
+function unbroadcast(result, original_shape) {
+  const unbroadcasted_result = _unbroadcast(result.shape, original_shape, result.data);
+  return new Tensor(unbroadcasted_result, { requires_grad: result.requires_grad }, { shape: original_shape });
+}
+function broadcast(tensor2, result_shape) {
+  return tensor2.mul(ones(result_shape));
+}
+BinaryFunctionMixin(
+  (a, b, a_index, _b_index) => a_index,
+  () => {
+  },
+  "__left_index__"
+);
+BinaryFunctionMixin(
+  (a, b, _a_index, b_index) => b_index,
+  () => {
+  },
+  "__right_index__"
+);
+BinaryFunctionMixin(
+  (a, b, a_index, b_index) => a[a_index] + b[b_index],
+  (_a, _b, aFn, bFn, dz) => {
+    aFn.backward(dz);
+    bFn.backward(dz);
+  },
+  "add"
+);
+BinaryFunctionMixin(
+  (a, b, a_index, b_index) => a[a_index] - b[b_index],
+  (_a, _b, aFn, bFn, dz) => {
+    aFn.backward(dz);
+    bFn.backward(dz.mul(new Tensor(-1)));
+  },
+  "sub"
+);
+BinaryFunctionMixin(
+  (a, b, a_index, b_index) => a[a_index] * b[b_index],
+  (a, b, aFn, bFn, dz) => {
+    aFn.backward(dz.mul(b));
+    bFn.backward(dz.mul(a));
+  },
+  "mul"
+);
+BinaryFunctionMixin(
+  (a, b, a_index, b_index) => a[a_index] / b[b_index],
+  (a, b, aFn, bFn, dz) => {
+    aFn.backward(dz.div(b));
+    bFn.backward(dz.mul(a).mul(new Tensor(-1)).div(b).div(b));
+  },
+  "div"
+);
+function _where(mask, x, fallback) {
+  const fb = typeof fallback === "number" ? fallback : null;
+  const maskData = mask.data;
+  const xData = x.data;
+  const fbData = fb === null ? fallback.data : null;
+  const data = new Array(x.dataLength());
+  for (let i = 0; i < data.length; i++) {
+    data[i] = maskData[i] ? xData[i] : fb !== null ? fb : fbData[i];
+  }
+  return new Tensor(data, {}, { shape: x.shape });
+}
+BinaryFunctionMixin(
+  (a, b, a_index, b_index) => Math.pow(a[a_index], b[b_index]),
+  (a, b, aFn, bFn, dz) => {
+    const ga = dz.mul(b).mul(a.pow(b.sub(new Tensor(1))));
+    const gb = dz.mul(a.pow(b)).mul(a.log());
+    aFn.backward(_where(a.ne(0), ga, ga.nan_to_num()));
+    bFn.backward(_where(a.ne(0), gb, 0));
+  },
+  "pow"
+);
+BinaryFunctionMixin(
+  (a, b, a_index, b_index) => a[a_index] % b[b_index],
+  (_a, _b, aFn, _bFn, dz) => {
+    aFn.backward(dz);
+  },
+  "fmod"
+);
+BinaryFunctionMixin(
+  (a, b, a_index, b_index) => Math.max(a[a_index], b[b_index]),
+  (a, b, aFn, bFn, dz) => {
+    const eq_mask = a.eq(b);
+    const a_mask = a.gt(b).add(eq_mask.mul(new Tensor(0.5)));
+    const b_mask = b.gt(a).add(eq_mask.mul(new Tensor(0.5)));
+    aFn.backward(dz.mul(a_mask));
+    bFn.backward(dz.mul(b_mask));
+  },
+  "maximum"
+);
+BinaryFunctionMixin(
+  (a, b, a_index, b_index) => Math.min(a[a_index], b[b_index]),
+  (a, b, aFn, bFn, dz) => {
+    const eq_mask = a.eq(b);
+    const a_mask = a.lt(b).add(eq_mask.mul(new Tensor(0.5)));
+    const b_mask = b.lt(a).add(eq_mask.mul(new Tensor(0.5)));
+    aFn.backward(dz.mul(a_mask));
+    bFn.backward(dz.mul(b_mask));
+  },
+  "minimum"
+);
+function _powint_tensor(a, n, operation = null) {
+  const aData = a.data;
+  const data = new Array(a.dataLength());
+  for (let i = 0; i < data.length; i++) {
+    data[i] = Math.pow(aData[i], n);
+  }
+  return new Tensor(
+    data,
+    { requires_grad: resultRequiresGrad(a) },
+    { operation, shape: a.shape }
+  );
+}
+class PowInt extends TorchFunction {
+  n;
+  _forward(a, n) {
+    const rg = resultRequiresGrad(a);
+    if (rg) {
+      this.saved_tensors = [a];
+      this.n = n;
+    }
+    this.next_functions.push(a.grad_fn ? a.grad_fn : nullOp);
+    return _powint_tensor(a, n, rg ? this : null);
+  }
+  _backward(dz) {
+    const [a] = this.saved_tensors;
+    const n = this.n;
+    const [aFn] = this.next_functions;
+    aFn.backward(dz.mul(n).mul(a.pow(n - 1)));
+  }
+}
+registerOperation("powint", PowInt);
+UnaryFunctionMixin(
+  (a, a_index) => Math.log(a[a_index]),
+  (a, aFn, dz) => {
+    aFn.backward(dz.mul(new Tensor(1).div(a)));
+  },
+  "log"
+);
+UnaryFunctionMixin(
+  (a, x) => Math.sqrt(a[x]),
+  (a, aFn, dz) => {
+    aFn.backward(dz.mul(new Tensor(1).div(a.sqrt()).div(2)));
+  },
+  "sqrt"
+);
+UnaryFunctionMixin(
+  (a, x) => Math.exp(a[x]),
+  (a, aFn, dz) => {
+    aFn.backward(dz.mul(a.exp()));
+  },
+  "exp"
+);
+UnaryFunctionMixin(
+  (a, x) => a[x] * a[x],
+  (a, aFn, dz) => {
+    aFn.backward(dz.mul(a).mul(new Tensor(2)));
+  },
+  "square"
+);
+UnaryFunctionMixin(
+  (a, x) => Math.abs(a[x]),
+  (a, aFn, dz) => {
+    aFn.backward(dz.mul(sign(a)));
+  },
+  "abs"
+);
+UnaryFunctionMixin(
+  (a, x) => Math.sign(a[x]),
+  (_a, aFn) => {
+    aFn.backward(0);
+  },
+  "sign"
+);
+UnaryFunctionMixin(
+  (a, x) => -a[x],
+  (_a, aFn, dz) => {
+    aFn.backward(dz.mul(new Tensor(-1)));
+  },
+  "neg"
+);
+UnaryFunctionMixin(
+  (a, x) => 1 / a[x],
+  (a, aFn, dz) => {
+    aFn.backward(dz.mul(a.pow(-2)).neg());
+  },
+  "reciprocal"
+);
+UnaryFunctionMixin(
+  (a, x) => {
+    const v = a[x];
+    if (Number.isNaN(v)) return 0;
+    if (v === Infinity) return 34028235e31;
+    if (v === -Infinity) return -34028235e31;
+    return v;
+  },
+  (a, aFn, dz) => {
+    aFn.backward(dz);
+  },
+  "nan_to_num"
+);
+class Reshape extends TorchFunction {
+  _forward(a, shape) {
+    const previous_length = a.dataLength();
+    const negIdx = shape.indexOf(-1);
+    if (negIdx !== -1) {
+      if (shape.indexOf(-1, negIdx + 1) !== -1) {
+        throw new Error("Only one -1 is allowed in reshape shape");
+      }
+      const known = shape.reduce((acc, val, i) => i === negIdx ? acc : acc * val, 1);
+      if (previous_length % known !== 0) {
+        throw new Error("Shape mismatch: cannot infer -1 dimension for shape " + a.shape + " -> " + shape);
+      }
+      shape = shape.slice();
+      shape[negIdx] = previous_length / known;
+    }
+    const target_length = shape.reduce((acc, val) => acc * val, 1);
+    if (previous_length !== target_length) {
+      throw new Error("Shape mismatch: " + a.shape + " and " + shape);
+    }
+    const rg = resultRequiresGrad(a);
+    if (rg) {
+      this.saved_tensors = [a];
+    }
+    if (a.grad_fn) {
+      this.next_functions.push(a.grad_fn);
+    } else {
+      this.next_functions.push(nullOp);
+    }
+    return new Tensor(
+      a.data,
+      { requires_grad: rg },
+      { operation: rg ? this : null, shape }
+    );
+  }
+  _backward(dz) {
+    const [a] = this.saved_tensors;
+    const [aFn] = this.next_functions;
+    aFn.backward(dz.reshape(a.shape));
+  }
+}
+registerOperation("reshape", Reshape);
+let Flatten$1 = class Flatten extends TorchFunction {
+  _forward(a, start_dim = 0, end_dim = -1) {
+    const ndim = a.shape.length;
+    const sd = start_dim < 0 ? start_dim + ndim : start_dim;
+    const ed = end_dim < 0 ? end_dim + ndim : end_dim;
+    const newShape = [
+      ...a.shape.slice(0, sd),
+      a.shape.slice(sd, ed + 1).reduce((acc, val) => acc * val, 1),
+      ...a.shape.slice(ed + 1)
+    ];
+    const rg = resultRequiresGrad(a);
+    if (rg) {
+      this.saved_tensors = [a];
+    }
+    if (a.grad_fn) {
+      this.next_functions.push(a.grad_fn);
+    } else {
+      this.next_functions.push(nullOp);
+    }
+    return new Tensor(
+      a.data,
+      { requires_grad: rg },
+      { operation: rg ? this : null, shape: newShape }
+    );
+  }
+  _backward(dz) {
+    const [a] = this.saved_tensors;
+    const [aFn] = this.next_functions;
+    aFn.backward(dz.reshape(a.shape));
+  }
+};
+registerOperation("flatten", Flatten$1);
+class Squeeze extends TorchFunction {
+  _forward(a, dim) {
+    const rg = resultRequiresGrad(a);
+    if (rg) {
+      this.saved_tensors = [a];
+    }
+    if (a.grad_fn) {
+      this.next_functions.push(a.grad_fn);
+    } else {
+      this.next_functions.push(nullOp);
+    }
+    let shape = [...a.shape];
+    if (dim !== void 0) {
+      if (dim < 0) {
+        dim += a.shape.length;
+      }
+      if (shape[dim] === 1) {
+        shape.splice(dim, 1);
+      }
+    } else {
+      shape = shape.filter((d) => d !== 1);
+    }
+    return new Tensor(
+      a.data,
+      { requires_grad: rg },
+      { operation: rg ? this : null, shape }
+    );
+  }
+  _backward(dz) {
+    const [a] = this.saved_tensors;
+    const [aFn] = this.next_functions;
+    aFn.backward(dz.reshape(a.shape));
+  }
+}
+registerOperation("squeeze", Squeeze);
+class Unsqueeze extends TorchFunction {
+  _forward(a, dim) {
+    const rg = resultRequiresGrad(a);
+    if (rg) {
+      this.saved_tensors = [a];
+    }
+    if (a.grad_fn) {
+      this.next_functions.push(a.grad_fn);
+    } else {
+      this.next_functions.push(nullOp);
+    }
+    if (dim < 0) {
+      dim += a.shape.length + 1;
+    }
+    const shape = [...a.shape];
+    shape.splice(dim, 0, 1);
+    return new Tensor(
+      a.data,
+      { requires_grad: rg },
+      { operation: rg ? this : null, shape }
+    );
+  }
+  _backward(dz) {
+    const [a] = this.saved_tensors;
+    const [aFn] = this.next_functions;
+    aFn.backward(dz.reshape(a.shape));
+  }
+}
+registerOperation("unsqueeze", Unsqueeze);
+class Expand extends TorchFunction {
+  _forward(a, expanded_shape) {
+    const rg = resultRequiresGrad(a);
+    if (rg) {
+      this.saved_tensors = [a];
+    }
+    if (a.grad_fn) {
+      this.next_functions.push(a.grad_fn);
+    } else {
+      this.next_functions.push(nullOp);
+    }
+    const offset = expanded_shape.length - a.shape.length;
+    const target_shape = expanded_shape.map((dim, i) => {
+      if (dim === -1) {
+        const orig_i = i - offset;
+        return orig_i >= 0 ? a.shape[orig_i] : 1;
+      }
+      return dim;
+    });
+    const outData = broadcast(a, target_shape).data;
+    return new Tensor(
+      outData,
+      { requires_grad: rg },
+      { operation: rg ? this : null, shape: target_shape }
+    );
+  }
+  _backward(dz) {
+    const [a] = this.saved_tensors;
+    const [aFn] = this.next_functions;
+    aFn.backward(unbroadcast(dz, a.shape));
+  }
+}
+registerOperation("expand", Expand);
+UnaryFunctionMixin(
+  (a, x) => Math.sin(a[x]),
+  (a, aFn, dz) => {
+    aFn.backward(dz.mul(a.cos()));
+  },
+  "sin"
+);
+UnaryFunctionMixin(
+  (a, x) => Math.cos(a[x]),
+  (a, aFn, dz) => {
+    aFn.backward(dz.mul(a.sin().neg()));
+  },
+  "cos"
+);
+UnaryFunctionMixin(
+  (a, x) => Math.tan(a[x]),
+  (a, aFn, dz) => {
+    aFn.backward(dz.mul(a.cos().pow(-2)));
+  },
+  "tan"
+);
+const Sum = ReductionFunctionMixin(
+  0,
+  (acc, val) => acc + val,
+  (a, expanded_dz) => expanded_dz,
+  "sum"
+);
+const Mean = ReductionFunctionMixin(
+  0,
+  (acc, val) => acc + val,
+  (a, expanded_dz, dim) => {
+    const target_shape = _get_reduction_shape(a.shape, dim, false);
+    const out_size = target_shape.length > 0 ? target_shape.reduce((acc, v) => acc * v, 1) : 1;
+    const N = a.dataLength() / out_size;
+    return expanded_dz.mul(new Tensor([1 / N]));
+  },
+  "mean",
+  (acc, count) => acc / count
+);
+const Max = ReductionFunctionMixin(
+  -Infinity,
+  (acc, val) => Math.max(acc, val),
+  (a, expanded_dz, dim) => {
+    const max_tensor = a.max(dim, true);
+    const max_expanded = max_tensor.expand(a.shape);
+    const mask = a.eq(max_expanded).detach();
+    return expanded_dz.mul(mask);
+  },
+  "max"
+);
+const Min = ReductionFunctionMixin(
+  Infinity,
+  (acc, val) => Math.min(acc, val),
+  (a, expanded_dz, dim) => {
+    const min_tensor = a.min(dim, true);
+    const min_expanded = min_tensor.expand(a.shape);
+    const mask = a.eq(min_expanded).detach();
+    return expanded_dz.mul(mask);
+  },
+  "min"
+);
+function _transpose_tensor(a, dim0, dim1, operation = null) {
+  if (a.shape.length + dim0 < 0 || a.shape.length + dim1 < 0) {
+    throw new Error(`Transpose: Dimension out of range (${dim0} and ${dim1})`);
+  }
+  dim0 = dim0 < 0 ? a.shape.length + dim0 : dim0;
+  dim1 = dim1 < 0 ? a.shape.length + dim1 : dim1;
+  const output_shape = [...a.shape];
+  [output_shape[dim0], output_shape[dim1]] = [output_shape[dim1], output_shape[dim0]];
+  const size = a.dataLength();
+  const data = new Array(size);
+  const aData = a.data;
+  const a_strides = new Array(a.shape.length);
+  const out_strides = new Array(output_shape.length);
+  for (let i = a.shape.length - 1, s = 1; i >= 0; i--) {
+    a_strides[i] = s;
+    s *= a.shape[i];
+  }
+  for (let i = output_shape.length - 1, s = 1; i >= 0; i--) {
+    out_strides[i] = s;
+    s *= output_shape[i];
+  }
+  for (let i = 0; i < size; i++) {
+    let idx = i;
+    let input_idx = 0;
+    for (let d = 0; d < output_shape.length; d++) {
+      const stride = out_strides[d];
+      const coord = Math.floor(idx / stride);
+      idx %= stride;
+      let input_d = d;
+      if (d === dim0) input_d = dim1;
+      else if (d === dim1) input_d = dim0;
+      input_idx += coord * a_strides[input_d];
+    }
+    data[i] = aData[input_idx];
+  }
+  return new Tensor(
+    data,
+    { requires_grad: resultRequiresGrad(a) },
+    { operation, shape: output_shape }
+  );
+}
+class Transpose extends TorchFunction {
+  dim0;
+  dim1;
+  _forward(a, dim0, dim1) {
+    const rg = resultRequiresGrad(a);
+    if (rg) {
+      this.saved_tensors = [a];
+      this.dim0 = dim0;
+      this.dim1 = dim1;
+    }
+    this.next_functions.push(a.grad_fn ? a.grad_fn : nullOp);
+    return _transpose_tensor(a, dim0, dim1, rg ? this : null);
+  }
+  _backward(dz) {
+    const dim0 = this.dim0;
+    const dim1 = this.dim1;
+    const [aFn] = this.next_functions;
+    aFn.backward(dz.transpose(dim0, dim1));
+  }
+}
+registerOperation("transpose", Transpose);
+function _matmul_tensor(a, b, operation = null) {
+  if (a.shape.length == 1 && b.shape.length == 1) {
+    return [a.mul(b).sum(), []];
+  }
+  const a_1d = a.shape.length == 1;
+  const b_1d = b.shape.length == 1;
+  const a_shape = a_1d ? [1, a.shape[0]] : a.shape;
+  const b_shape = b_1d ? [b.shape[0], 1] : b.shape;
+  if (a_shape[a_shape.length - 1] != b_shape[b_shape.length - 2]) {
+    throw new Error(`Shapes cannot be multiplied (${a_shape.join("x")} and ${b_shape.join("x")})`);
+  }
+  const broadcast_shape = _broadcast_shape(a_shape.slice(0, -2), b_shape.slice(0, -2)).concat([
+    a_shape[a_shape.length - 2],
+    b_shape[b_shape.length - 1]
+  ]);
+  const output_size = broadcast_shape.reduce((acc, val) => acc * val, 1);
+  const data = new Array(output_size).fill(0);
+  const padded_a_shape = _pad_shape(a_shape, broadcast_shape);
+  const padded_b_shape = _pad_shape(b_shape, broadcast_shape);
+  const dim_M = broadcast_shape[broadcast_shape.length - 2];
+  const dim_N = broadcast_shape[broadcast_shape.length - 1];
+  const dim_K = a_shape[a_shape.length - 1];
+  const aData = a.data;
+  const bData = b.data;
+  for (let i = 0; i < output_size; i++) {
+    const mn_idx = i % (dim_M * dim_N);
+    const m = Math.floor(mn_idx / dim_N);
+    const n = mn_idx % dim_N;
+    const base_a = _get_original_index(padded_a_shape, broadcast_shape, i - n);
+    const base_b = _get_original_index(padded_b_shape, broadcast_shape, i - m * dim_N);
+    let sum2 = 0;
+    for (let k = 0; k < dim_K; k++) {
+      sum2 += aData[base_a + k] * bData[base_b + k * dim_N];
+    }
+    data[i] = sum2;
+  }
+  let shape_after_removing_extra_dims = [...broadcast_shape];
+  if (a_1d) {
+    shape_after_removing_extra_dims = shape_after_removing_extra_dims.slice(0, -2).concat([broadcast_shape[broadcast_shape.length - 1]]);
+  }
+  if (b_1d) {
+    shape_after_removing_extra_dims = shape_after_removing_extra_dims.slice(0, -1);
+  }
+  return [new Tensor(
+    data,
+    { requires_grad: resultRequiresGrad(a, b) },
+    { operation, shape: shape_after_removing_extra_dims }
+  ), shape_after_removing_extra_dims];
+}
+class Matmul extends BinaryFunction {
+  shape;
+  _forward(a, b) {
+    const rg = resultRequiresGrad(a, b);
+    if (rg) {
+      this.saved_tensors = [a, b];
+    }
+    this.next_functions.push(a.grad_fn ? a.grad_fn : nullOp);
+    this.next_functions.push(b.grad_fn ? b.grad_fn : nullOp);
+    const result = _matmul_tensor(a, b, rg ? this : null);
+    this.shape = result[1];
+    return result[0];
+  }
+  _backward(dz) {
+    const [a, b] = this.saved_tensors;
+    const [aFn, bFn] = this.next_functions;
+    if (a.shape.length === 1 && b.shape.length === 1) {
+      aFn.backward(dz.mul(b));
+      bFn.backward(dz.mul(a));
+      return;
+    }
+    if (a.shape.length === 1) {
+      const dz1 = dz.unsqueeze(-2);
+      const a1 = a.unsqueeze(-2);
+      let da2 = dz1.matmul(b.transpose(-2, -1));
+      let db2 = a1.transpose(-2, -1).matmul(dz1);
+      da2 = da2.squeeze(-2);
+      db2 = unbroadcast(db2, b.shape);
+      aFn.backward(da2);
+      bFn.backward(db2);
+      return;
+    }
+    if (b.shape.length === 1) {
+      const dz1 = dz.unsqueeze(-1);
+      const b1 = b.unsqueeze(-1);
+      let da2 = dz1.matmul(b1.transpose(-2, -1));
+      let db2 = a.transpose(-2, -1).matmul(dz1);
+      da2 = unbroadcast(da2, a.shape);
+      db2 = db2.squeeze(-1);
+      aFn.backward(da2);
+      bFn.backward(db2);
+      return;
+    }
+    let da = dz.matmul(b.transpose(-2, -1));
+    let db = a.transpose(-2, -1).matmul(dz);
+    da = unbroadcast(da, a.shape);
+    db = unbroadcast(db, b.shape);
+    aFn.backward(da);
+    bFn.backward(db);
+  }
+}
+registerOperation("matmul", Matmul);
+function _convNd_forward(input, weight, bias, stride, padding, dilation, groups, dims) {
+  const stride_arr = typeof stride === "number" ? new Array(dims).fill(stride) : stride;
+  const padding_arr = typeof padding === "number" ? new Array(dims).fill(padding) : padding;
+  const dilation_arr = typeof dilation === "number" ? new Array(dims).fill(dilation) : dilation;
+  const batch_size = input.shape[0];
+  const in_channels = input.shape[1];
+  const out_channels = weight.shape[0];
+  const in_dims = input.shape.slice(2);
+  const kernel_dims = weight.shape.slice(2);
+  if (in_channels !== weight.shape[1] * groups) {
+    throw new Error(`in_channels (${in_channels}) must be divisible by groups (${groups}) and match weight.shape[1] * groups (${weight.shape[1] * groups})`);
+  }
+  const out_dims = in_dims.map((in_dim, i) => {
+    return Math.floor((in_dim + 2 * padding_arr[i] - dilation_arr[i] * (kernel_dims[i] - 1) - 1) / stride_arr[i] + 1);
+  });
+  const output_shape = [batch_size, out_channels, ...out_dims];
+  const output_size = output_shape.reduce((a, b) => a * b, 1);
+  const output_data = new Array(output_size).fill(0);
+  const get_strides = (shape) => {
+    const strides = new Array(shape.length);
+    let s = 1;
+    for (let i = shape.length - 1; i >= 0; i--) {
+      strides[i] = s;
+      s *= shape[i];
+    }
+    return strides;
+  };
+  const in_strides = get_strides(input.shape);
+  const w_strides = get_strides(weight.shape);
+  const out_strides = get_strides(output_shape);
+  const in_channels_per_group = in_channels / groups;
+  const out_channels_per_group = out_channels / groups;
+  const inputData = input.data;
+  const weightData = weight.data;
+  const biasData = bias ? bias.data : null;
+  for (let b = 0; b < batch_size; b++) {
+    for (let g = 0; g < groups; g++) {
+      for (let oc_g = 0; oc_g < out_channels_per_group; oc_g++) {
+        const oc = g * out_channels_per_group + oc_g;
+        const out_spatial_size = out_dims.reduce((a, b2) => a * b2, 1);
+        for (let os_idx = 0; os_idx < out_spatial_size; os_idx++) {
+          const os_coords = new Array(dims);
+          let temp_os = os_idx;
+          for (let d = dims - 1; d >= 0; d--) {
+            os_coords[d] = temp_os % out_dims[d];
+            temp_os = Math.floor(temp_os / out_dims[d]);
+          }
+          let sum2 = biasData ? biasData[oc] : 0;
+          for (let ic_g = 0; ic_g < in_channels_per_group; ic_g++) {
+            const ic = g * in_channels_per_group + ic_g;
+            const kernel_spatial_size = kernel_dims.reduce((a, b2) => a * b2, 1);
+            for (let ks_idx = 0; ks_idx < kernel_spatial_size; ks_idx++) {
+              const ks_coords = new Array(dims);
+              let temp_ks = ks_idx;
+              for (let d = dims - 1; d >= 0; d--) {
+                ks_coords[d] = temp_ks % kernel_dims[d];
+                temp_ks = Math.floor(temp_ks / kernel_dims[d]);
+              }
+              let is_valid = true;
+              const is_coords = new Array(dims);
+              for (let d = 0; d < dims; d++) {
+                const in_coord = os_coords[d] * stride_arr[d] + ks_coords[d] * dilation_arr[d] - padding_arr[d];
+                if (in_coord < 0 || in_coord >= in_dims[d]) {
+                  is_valid = false;
+                  break;
+                }
+                is_coords[d] = in_coord;
+              }
+              if (is_valid) {
+                let in_flat_idx = b * in_strides[0] + ic * in_strides[1];
+                for (let d = 0; d < dims; d++) in_flat_idx += is_coords[d] * in_strides[d + 2];
+                let w_flat_idx = oc * w_strides[0] + ic_g * w_strides[1];
+                for (let d = 0; d < dims; d++) w_flat_idx += ks_coords[d] * w_strides[d + 2];
+                sum2 += inputData[in_flat_idx] * weightData[w_flat_idx];
+              }
+            }
+          }
+          let out_flat_idx = b * out_strides[0] + oc * out_strides[1];
+          for (let d = 0; d < dims; d++) out_flat_idx += os_coords[d] * out_strides[d + 2];
+          output_data[out_flat_idx] = sum2;
+        }
+      }
+    }
+  }
+  return new Tensor(output_data, { requires_grad: false }, { shape: output_shape });
+}
+function _convNd_backward(dz, input, weight, bias, stride, padding, dilation, groups, dims, input_requires_grad, weight_requires_grad) {
+  const stride_arr = typeof stride === "number" ? new Array(dims).fill(stride) : stride;
+  const padding_arr = typeof padding === "number" ? new Array(dims).fill(padding) : padding;
+  const dilation_arr = typeof dilation === "number" ? new Array(dims).fill(dilation) : dilation;
+  const batch_size = input.shape[0];
+  const in_channels = input.shape[1];
+  const out_channels = weight.shape[0];
+  const in_dims = input.shape.slice(2);
+  const kernel_dims = weight.shape.slice(2);
+  const out_dims = dz.shape.slice(2);
+  const get_strides = (shape) => {
+    const strides = new Array(shape.length);
+    let s = 1;
+    for (let i = shape.length - 1; i >= 0; i--) {
+      strides[i] = s;
+      s *= shape[i];
+    }
+    return strides;
+  };
+  const in_strides = get_strides(input.shape);
+  const w_strides = get_strides(weight.shape);
+  const dz_strides = get_strides(dz.shape);
+  const dzData = dz.data;
+  const weightDataBwd = weight.data;
+  const inputDataBwd = input.data;
+  let dInput = null;
+  let dWeight = null;
+  let dBias = null;
+  let dInput_data = null;
+  let dWeight_data = null;
+  if (input_requires_grad) {
+    dInput_data = new Array(input.dataLength()).fill(0);
+  }
+  if (weight_requires_grad) {
+    dWeight_data = new Array(weight.dataLength()).fill(0);
+  }
+  const in_channels_per_group = in_channels / groups;
+  const out_channels_per_group = out_channels / groups;
+  for (let b = 0; b < batch_size; b++) {
+    for (let g = 0; g < groups; g++) {
+      for (let oc_g = 0; oc_g < out_channels_per_group; oc_g++) {
+        const oc = g * out_channels_per_group + oc_g;
+        const out_spatial_size = out_dims.reduce((a, b2) => a * b2, 1);
+        for (let os_idx = 0; os_idx < out_spatial_size; os_idx++) {
+          const os_coords = new Array(dims);
+          let temp_os = os_idx;
+          for (let d = dims - 1; d >= 0; d--) {
+            os_coords[d] = temp_os % out_dims[d];
+            temp_os = Math.floor(temp_os / out_dims[d]);
+          }
+          let dz_flat_idx = b * dz_strides[0] + oc * dz_strides[1];
+          for (let d = 0; d < dims; d++) dz_flat_idx += os_coords[d] * dz_strides[d + 2];
+          const dz_val = dzData[dz_flat_idx];
+          for (let ic_g = 0; ic_g < in_channels_per_group; ic_g++) {
+            const ic = g * in_channels_per_group + ic_g;
+            const kernel_spatial_size = kernel_dims.reduce((a, b2) => a * b2, 1);
+            for (let ks_idx = 0; ks_idx < kernel_spatial_size; ks_idx++) {
+              const ks_coords = new Array(dims);
+              let temp_ks = ks_idx;
+              for (let d = dims - 1; d >= 0; d--) {
+                ks_coords[d] = temp_ks % kernel_dims[d];
+                temp_ks = Math.floor(temp_ks / kernel_dims[d]);
+              }
+              let is_valid = true;
+              const is_coords = new Array(dims);
+              for (let d = 0; d < dims; d++) {
+                const in_coord = os_coords[d] * stride_arr[d] + ks_coords[d] * dilation_arr[d] - padding_arr[d];
+                if (in_coord < 0 || in_coord >= in_dims[d]) {
+                  is_valid = false;
+                  break;
+                }
+                is_coords[d] = in_coord;
+              }
+              if (is_valid) {
+                let in_flat_idx = b * in_strides[0] + ic * in_strides[1];
+                for (let d = 0; d < dims; d++) in_flat_idx += is_coords[d] * in_strides[d + 2];
+                let w_flat_idx = oc * w_strides[0] + ic_g * w_strides[1];
+                for (let d = 0; d < dims; d++) w_flat_idx += ks_coords[d] * w_strides[d + 2];
+                if (input_requires_grad) {
+                  dInput_data[in_flat_idx] += dz_val * weightDataBwd[w_flat_idx];
+                }
+                if (weight_requires_grad) {
+                  dWeight_data[w_flat_idx] += dz_val * inputDataBwd[in_flat_idx];
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+  if (input_requires_grad) dInput = new Tensor(dInput_data, { requires_grad: false }, { shape: input.shape });
+  if (weight_requires_grad) dWeight = new Tensor(dWeight_data, { requires_grad: false }, { shape: weight.shape });
+  if (bias && bias.requires_grad) {
+    const sum_dims = [0];
+    for (let d = 2; d < dz.shape.length; d++) sum_dims.push(d);
+    dBias = dz.sum(sum_dims);
+  }
+  return [dInput, dWeight, dBias];
+}
+class Conv1dOp extends TorchFunction {
+  stride;
+  padding;
+  dilation;
+  groups;
+  _forward(input, weight, bias, stride = 1, padding = 0, dilation = 1, groups = 1) {
+    const rg = resultRequiresGrad(input, weight, ...bias ? [bias] : []);
+    if (rg) {
+      this.saved_tensors = [input, weight];
+      if (bias) this.saved_tensors.push(bias);
+    }
+    this.next_functions.push(input.grad_fn ? input.grad_fn : nullOp);
+    this.next_functions.push(weight.grad_fn ? weight.grad_fn : nullOp);
+    if (bias) this.next_functions.push(bias.grad_fn ? bias.grad_fn : nullOp);
+    this.stride = stride;
+    this.padding = padding;
+    this.dilation = dilation;
+    this.groups = groups;
+    const res = _convNd_forward(input, weight, bias, stride, padding, dilation, groups, 1);
+    res.requires_grad = rg;
+    res.grad_fn = rg ? this : null;
+    return res;
+  }
+  _backward(dz) {
+    const input = this.saved_tensors[0];
+    const weight = this.saved_tensors[1];
+    const bias = this.saved_tensors.length > 2 ? this.saved_tensors[2] : null;
+    const [inputFn, weightFn, biasFn] = this.next_functions;
+    const [dInput, dWeight, dBias] = _convNd_backward(
+      dz,
+      input,
+      weight,
+      bias,
+      this.stride,
+      this.padding,
+      this.dilation,
+      this.groups,
+      1,
+      input.requires_grad,
+      weight.requires_grad
+    );
+    if (input.requires_grad) inputFn.backward(dInput);
+    if (weight.requires_grad) weightFn.backward(dWeight);
+    if (bias && bias.requires_grad) biasFn.backward(dBias);
+  }
+}
+registerOperation("conv1d", Conv1dOp);
+class Conv2dOp extends TorchFunction {
+  stride;
+  padding;
+  dilation;
+  groups;
+  _forward(input, weight, bias, stride = 1, padding = 0, dilation = 1, groups = 1) {
+    const rg = resultRequiresGrad(input, weight, ...bias ? [bias] : []);
+    if (rg) {
+      this.saved_tensors = [input, weight];
+      if (bias) this.saved_tensors.push(bias);
+    }
+    this.next_functions.push(input.grad_fn ? input.grad_fn : nullOp);
+    this.next_functions.push(weight.grad_fn ? weight.grad_fn : nullOp);
+    if (bias) this.next_functions.push(bias.grad_fn ? bias.grad_fn : nullOp);
+    this.stride = stride;
+    this.padding = padding;
+    this.dilation = dilation;
+    this.groups = groups;
+    const res = _convNd_forward(input, weight, bias, stride, padding, dilation, groups, 2);
+    res.requires_grad = rg;
+    res.grad_fn = rg ? this : null;
+    return res;
+  }
+  _backward(dz) {
+    const input = this.saved_tensors[0];
+    const weight = this.saved_tensors[1];
+    const bias = this.saved_tensors.length > 2 ? this.saved_tensors[2] : null;
+    const [inputFn, weightFn, biasFn] = this.next_functions;
+    const [dInput, dWeight, dBias] = _convNd_backward(
+      dz,
+      input,
+      weight,
+      bias,
+      this.stride,
+      this.padding,
+      this.dilation,
+      this.groups,
+      2,
+      input.requires_grad,
+      weight.requires_grad
+    );
+    if (input.requires_grad) inputFn.backward(dInput);
+    if (weight.requires_grad) weightFn.backward(dWeight);
+    if (bias && bias.requires_grad) biasFn.backward(dBias);
+  }
+}
+registerOperation("conv2d", Conv2dOp);
+class Conv3dOp extends TorchFunction {
+  stride;
+  padding;
+  dilation;
+  groups;
+  _forward(input, weight, bias, stride = 1, padding = 0, dilation = 1, groups = 1) {
+    const rg = resultRequiresGrad(input, weight, ...bias ? [bias] : []);
+    if (rg) {
+      this.saved_tensors = [input, weight];
+      if (bias) this.saved_tensors.push(bias);
+    }
+    this.next_functions.push(input.grad_fn ? input.grad_fn : nullOp);
+    this.next_functions.push(weight.grad_fn ? weight.grad_fn : nullOp);
+    if (bias) this.next_functions.push(bias.grad_fn ? bias.grad_fn : nullOp);
+    this.stride = stride;
+    this.padding = padding;
+    this.dilation = dilation;
+    this.groups = groups;
+    const res = _convNd_forward(input, weight, bias, stride, padding, dilation, groups, 3);
+    res.requires_grad = rg;
+    res.grad_fn = rg ? this : null;
+    return res;
+  }
+  _backward(dz) {
+    const input = this.saved_tensors[0];
+    const weight = this.saved_tensors[1];
+    const bias = this.saved_tensors.length > 2 ? this.saved_tensors[2] : null;
+    const [inputFn, weightFn, biasFn] = this.next_functions;
+    const [dInput, dWeight, dBias] = _convNd_backward(
+      dz,
+      input,
+      weight,
+      bias,
+      this.stride,
+      this.padding,
+      this.dilation,
+      this.groups,
+      3,
+      input.requires_grad,
+      weight.requires_grad
+    );
+    if (input.requires_grad) inputFn.backward(dInput);
+    if (weight.requires_grad) weightFn.backward(dWeight);
+    if (bias && bias.requires_grad) biasFn.backward(dBias);
+  }
+}
+registerOperation("conv3d", Conv3dOp);
+BinaryFunctionMixin(
+  (a, b, a_index, b_index) => a[a_index] < b[b_index] ? 1 : 0,
+  () => {
+  },
+  "lt"
+);
+BinaryFunctionMixin(
+  (a, b, a_index, b_index) => a[a_index] > b[b_index] ? 1 : 0,
+  () => {
+  },
+  "gt"
+);
+BinaryFunctionMixin(
+  (a, b, a_index, b_index) => a[a_index] <= b[b_index] ? 1 : 0,
+  () => {
+  },
+  "le"
+);
+BinaryFunctionMixin(
+  (a, b, a_index, b_index) => a[a_index] >= b[b_index] ? 1 : 0,
+  () => {
+  },
+  "ge"
+);
+BinaryFunctionMixin(
+  (a, b, a_index, b_index) => a[a_index] == b[b_index] ? 1 : 0,
+  () => {
+  },
+  "eq"
+);
+BinaryFunctionMixin(
+  (a, b, a_index, b_index) => a[a_index] != b[b_index] ? 1 : 0,
+  () => {
+  },
+  "ne"
+);
+class Cat extends TorchFunction {
+  _dim;
+  _input_sizes;
+  _forward(tensors, dim = 0) {
+    if (tensors.length === 0) {
+      throw new Error("torch.cat: expected a non-empty list of Tensors");
+    }
+    const ndim = tensors[0].shape.length;
+    if (ndim === 0) {
+      throw new Error("torch.cat: zero-dimensional tensors cannot be concatenated");
+    }
+    if (dim < 0) dim = dim + ndim;
+    if (dim < 0 || dim >= ndim) {
+      throw new Error(`torch.cat: dimension out of range`);
+    }
+    for (let i = 1; i < tensors.length; i++) {
+      if (tensors[i].shape.length !== ndim) {
+        throw new Error("torch.cat: all tensors must have the same number of dimensions");
+      }
+      for (let d = 0; d < ndim; d++) {
+        if (d !== dim && tensors[i].shape[d] !== tensors[0].shape[d]) {
+          throw new Error(`torch.cat: all tensors must have the same shape, except in dimension ${dim}`);
+        }
+      }
+    }
+    const rg = resultRequiresGrad(...tensors);
+    if (rg) {
+      this.saved_tensors = [...tensors];
+      this._dim = dim;
+      this._input_sizes = tensors.map((t) => t.shape[dim]);
+    }
+    for (const t of tensors) {
+      this.next_functions.push(t.grad_fn ? t.grad_fn : nullOp);
+    }
+    const result_shape = [...tensors[0].shape];
+    result_shape[dim] = tensors.reduce((sum2, t) => sum2 + t.shape[dim], 0);
+    const inner_size = result_shape.slice(dim + 1).reduce((a, b) => a * b, 1);
+    const outer_size = result_shape.slice(0, dim).reduce((a, b) => a * b, 1);
+    const total_size = result_shape.reduce((a, b) => a * b, 1);
+    const data = new Array(total_size);
+    let out_idx = 0;
+    for (let o = 0; o < outer_size; o++) {
+      for (const t of tensors) {
+        const block_size = t.shape[dim] * inner_size;
+        const tData = t.data;
+        const src_base = o * block_size;
+        for (let i = 0; i < block_size; i++) {
+          data[out_idx++] = tData[src_base + i];
+        }
+      }
+    }
+    return new Tensor(data, { requires_grad: rg }, { operation: rg ? this : null, shape: result_shape });
+  }
+  _backward(dz) {
+    const tensors = this.saved_tensors;
+    const dim = this._dim;
+    const input_sizes = this._input_sizes;
+    const inner_size = dz.shape.slice(dim + 1).reduce((a, b) => a * b, 1);
+    const outer_size = dz.shape.slice(0, dim).reduce((a, b) => a * b, 1);
+    const dzData = dz.data;
+    const grad_datas = tensors.map((t) => new Array(t.dataLength()));
+    let dz_idx = 0;
+    for (let o = 0; o < outer_size; o++) {
+      for (let i = 0; i < tensors.length; i++) {
+        const block_size = input_sizes[i] * inner_size;
+        const dst_base = o * block_size;
+        for (let j = 0; j < block_size; j++) {
+          grad_datas[i][dst_base + j] = dzData[dz_idx++];
+        }
+      }
+    }
+    for (let i = 0; i < tensors.length; i++) {
+      this.next_functions[i].backward(
+        new Tensor(grad_datas[i], {}, { shape: tensors[i].shape })
+      );
+    }
+  }
+}
+registerOperation("cat", Cat);
+let Softmax$1 = class Softmax extends TorchFunction {
+  dim;
+  _forward(input, dim) {
+    this.dim = dim;
+    const rg = resultRequiresGrad(input);
+    this.next_functions.push(input.grad_fn ? input.grad_fn : nullOp);
+    const shape = input.shape;
+    const ndim = shape.length;
+    const d = dim < 0 ? dim + ndim : dim;
+    const inputData = input.data;
+    const outputData = new Array(input.dataLength());
+    const outer = shape.slice(0, d).reduce((a, b) => a * b, 1);
+    const dimSize = shape[d];
+    const inner = shape.slice(d + 1).reduce((a, b) => a * b, 1);
+    for (let o = 0; o < outer; o++) {
+      for (let i = 0; i < inner; i++) {
+        let maxVal = -Infinity;
+        for (let k = 0; k < dimSize; k++) {
+          const idx = o * dimSize * inner + k * inner + i;
+          if (inputData[idx] > maxVal) maxVal = inputData[idx];
+        }
+        let sumExp = 0;
+        for (let k = 0; k < dimSize; k++) {
+          const idx = o * dimSize * inner + k * inner + i;
+          sumExp += Math.exp(inputData[idx] - maxVal);
+        }
+        for (let k = 0; k < dimSize; k++) {
+          const idx = o * dimSize * inner + k * inner + i;
+          outputData[idx] = Math.exp(inputData[idx] - maxVal) / sumExp;
+        }
+      }
+    }
+    const result = new Tensor(outputData, { requires_grad: rg }, { operation: rg ? this : null, shape: [...shape] });
+    if (rg) {
+      this.saved_tensors = [result];
+    }
+    return result;
+  }
+  _backward(dz) {
+    const [softmaxOut] = this.saved_tensors;
+    const [inputFn] = this.next_functions;
+    const shape = softmaxOut.shape;
+    const ndim = shape.length;
+    const d = this.dim < 0 ? this.dim + ndim : this.dim;
+    const sData = softmaxOut.data;
+    const dzData = dz.data;
+    const outer = shape.slice(0, d).reduce((a, b) => a * b, 1);
+    const dimSize = shape[d];
+    const inner = shape.slice(d + 1).reduce((a, b) => a * b, 1);
+    const gradData = new Array(softmaxOut.dataLength());
+    for (let o = 0; o < outer; o++) {
+      for (let i = 0; i < inner; i++) {
+        let dotProd = 0;
+        for (let k = 0; k < dimSize; k++) {
+          const idx = o * dimSize * inner + k * inner + i;
+          dotProd += dzData[idx] * sData[idx];
+        }
+        for (let k = 0; k < dimSize; k++) {
+          const idx = o * dimSize * inner + k * inner + i;
+          gradData[idx] = sData[idx] * (dzData[idx] - dotProd);
+        }
+      }
+    }
+    inputFn.backward(new Tensor(gradData, {}, { shape: [...shape] }));
+  }
+};
+registerOperation("softmax", Softmax$1);
+class Clamp extends TorchFunction {
+  min_val;
+  max_val;
+  _forward(input, min_val, max_val) {
+    this.min_val = min_val;
+    this.max_val = max_val;
+    const rg = resultRequiresGrad(input);
+    if (rg) {
+      this.saved_tensors = [input];
+    }
+    this.next_functions.push(input.grad_fn ? input.grad_fn : nullOp);
+    const inputData = input.data;
+    const outputData = inputData.map((v) => Math.min(Math.max(v, min_val), max_val));
+    return new Tensor(outputData, { requires_grad: rg }, { operation: rg ? this : null, shape: [...input.shape] });
+  }
+  _backward(dz) {
+    const [input] = this.saved_tensors;
+    const [inputFn] = this.next_functions;
+    const min_val = this.min_val;
+    const max_val = this.max_val;
+    const inputData = input.data;
+    const dzData = dz.data;
+    const gradData = inputData.map(
+      (v, i) => v > min_val && v < max_val ? dzData[i] : 0
+    );
+    inputFn.backward(new Tensor(gradData, {}, { shape: [...input.shape] }));
+  }
+}
+registerOperation("clamp", Clamp);
+UnaryFunctionMixin(
+  (a, x) => Math.max(a[x], 0),
+  (a, aFn, dz) => {
+    aFn.backward(dz.mul(a.gt(0)));
+  },
+  "relu"
+);
+UnaryFunctionMixin(
+  (a, x) => 1 / (1 + Math.exp(-a[x])),
+  (a, aFn, dz) => {
+    const res = a.sigmoid();
+    aFn.backward(res.mul(res.mul(-1).add(1)).mul(dz));
+  },
+  "sigmoid"
+);
+UnaryFunctionMixin(
+  (a, x) => Math.tanh(a[x]),
+  (a, aFn, dz) => {
+    const tanh_a = a.tanh();
+    aFn.backward(dz.mul(tanh_a.mul(tanh_a).mul(-1).add(1)));
+  },
+  "tanh"
+);
+class CrossEntropyLossOp extends TorchFunction {
+  N = 0;
+  C = 0;
+  reduction = "mean";
+  _forward(input, target, reduction = "mean") {
+    this.reduction = reduction;
+    const rg = resultRequiresGrad(input);
+    if (rg) {
+      this.saved_tensors = [input, target];
+    }
+    this.next_functions.push(input.grad_fn ? input.grad_fn : nullOp);
+    const shape = input.shape;
+    const N = shape[0];
+    const C = shape[1];
+    this.N = N;
+    this.C = C;
+    const inputData = input.data;
+    const targetData = target.data;
+    const perSampleLoss = new Array(N);
+    for (let i = 0; i < N; i++) {
+      const rowOffset = i * C;
+      let maxVal = -Infinity;
+      for (let j = 0; j < C; j++) {
+        if (inputData[rowOffset + j] > maxVal) {
+          maxVal = inputData[rowOffset + j];
+        }
+      }
+      let sumExp = 0;
+      for (let j = 0; j < C; j++) {
+        sumExp += Math.exp(inputData[rowOffset + j] - maxVal);
+      }
+      const logSumExp = Math.log(sumExp);
+      const t = targetData[i];
+      const logSoftmax = inputData[rowOffset + t] - maxVal - logSumExp;
+      perSampleLoss[i] = -logSoftmax;
+    }
+    let lossData;
+    let resultShape;
+    if (reduction === "none") {
+      lossData = perSampleLoss;
+      resultShape = [N];
+    } else if (reduction === "sum") {
+      lossData = [perSampleLoss.reduce((a, b) => a + b, 0)];
+      resultShape = [];
+    } else {
+      lossData = [perSampleLoss.reduce((a, b) => a + b, 0) / N];
+      resultShape = [];
+    }
+    const result = new Tensor(lossData, { requires_grad: rg }, { operation: rg ? this : null, shape: resultShape });
+    return result;
+  }
+  _backward(dz) {
+    const [input, target] = this.saved_tensors;
+    const [inputFn] = this.next_functions;
+    const N = this.N;
+    const C = this.C;
+    const reduction = this.reduction;
+    const inputData = input.data;
+    const targetData = target.data;
+    let dzData;
+    if (typeof dz === "number") {
+      dzData = new Array(reduction === "none" ? N : 1).fill(dz);
+    } else {
+      dzData = [...dz.data];
+    }
+    const grad = new Array(N * C);
+    for (let i = 0; i < N; i++) {
+      const rowOffset = i * C;
+      let maxVal = -Infinity;
+      for (let j = 0; j < C; j++) {
+        if (inputData[rowOffset + j] > maxVal) {
+          maxVal = inputData[rowOffset + j];
+        }
+      }
+      let sumExp = 0;
+      for (let j = 0; j < C; j++) {
+        sumExp += Math.exp(inputData[rowOffset + j] - maxVal);
+      }
+      const t = targetData[i];
+      const dzVal = reduction === "none" ? dzData[i] : dzData[0];
+      const scale = reduction === "mean" ? dzVal / N : dzVal;
+      for (let j = 0; j < C; j++) {
+        const softmax_j = Math.exp(inputData[rowOffset + j] - maxVal) / sumExp;
+        const oneHot = j === t ? 1 : 0;
+        grad[rowOffset + j] = (softmax_j - oneHot) * scale;
+      }
+    }
+    const gradTensor = new Tensor(grad, {}, { shape: [N, C] });
+    inputFn.backward(gradTensor);
+  }
+}
+registerOperation("cross_entropy_loss", CrossEntropyLossOp);
+class LeakyReluOp extends TorchFunction {
+  negative_slope;
+  _forward(input, negative_slope = 0.01) {
+    this.negative_slope = negative_slope;
+    const rg = resultRequiresGrad(input);
+    if (rg) {
+      this.saved_tensors = [input];
+    }
+    this.next_functions.push(input.grad_fn ? input.grad_fn : nullOp);
+    const inputData = input.data;
+    const outputData = inputData.map((v) => v > 0 ? v : negative_slope * v);
+    return new Tensor(outputData, { requires_grad: rg }, { operation: rg ? this : null, shape: [...input.shape] });
+  }
+  _backward(dz) {
+    const [input] = this.saved_tensors;
+    const [inputFn] = this.next_functions;
+    const ns = this.negative_slope;
+    const inputData = input.data;
+    const dzData = dz.data;
+    const gradData = inputData.map((v, i) => v > 0 ? dzData[i] : ns * dzData[i]);
+    inputFn.backward(new Tensor(gradData, {}, { shape: [...input.shape] }));
+  }
+}
+registerOperation("leaky_relu", LeakyReluOp);
+class MaxPool2dOp extends TorchFunction {
+  pool_h;
+  pool_w;
+  stride_h;
+  stride_w;
+  pad_h;
+  pad_w;
+  argmax_data;
+  input_ndim;
+  _forward(input, kernel_size, stride, padding = 0) {
+    const kArr = typeof kernel_size === "number" ? [kernel_size, kernel_size] : kernel_size;
+    const sArr = stride === void 0 ? kArr : typeof stride === "number" ? [stride, stride] : stride;
+    const pArr = typeof padding === "number" ? [padding, padding] : padding;
+    this.pool_h = kArr[0];
+    this.pool_w = kArr[1];
+    this.stride_h = sArr[0];
+    this.stride_w = sArr[1];
+    this.pad_h = pArr[0];
+    this.pad_w = pArr[1];
+    this.input_ndim = input.shape.length;
+    const is4d = input.shape.length === 4;
+    let N, C, H, W;
+    if (is4d) {
+      [N, C, H, W] = input.shape;
+    } else {
+      N = 1;
+      [C, H, W] = input.shape;
+    }
+    const H_out = Math.floor((H + 2 * this.pad_h - this.pool_h) / this.stride_h) + 1;
+    const W_out = Math.floor((W + 2 * this.pad_w - this.pool_w) / this.stride_w) + 1;
+    const rg = resultRequiresGrad(input);
+    if (rg) {
+      this.saved_tensors = [input];
+    }
+    this.next_functions.push(input.grad_fn ? input.grad_fn : nullOp);
+    const inputData = input.data;
+    const totalOut = N * C * H_out * W_out;
+    const outputData = new Array(totalOut);
+    const argmax = new Array(totalOut);
+    for (let n = 0; n < N; n++) {
+      for (let c = 0; c < C; c++) {
+        for (let oh = 0; oh < H_out; oh++) {
+          for (let ow = 0; ow < W_out; ow++) {
+            let maxVal = -Infinity;
+            let maxIdx = -1;
+            for (let kh = 0; kh < this.pool_h; kh++) {
+              for (let kw = 0; kw < this.pool_w; kw++) {
+                const ih = oh * this.stride_h - this.pad_h + kh;
+                const iw = ow * this.stride_w - this.pad_w + kw;
+                if (ih >= 0 && ih < H && iw >= 0 && iw < W) {
+                  const inputIdx = ((n * C + c) * H + ih) * W + iw;
+                  if (inputData[inputIdx] > maxVal) {
+                    maxVal = inputData[inputIdx];
+                    maxIdx = inputIdx;
+                  }
+                }
+              }
+            }
+            const outIdx = ((n * C + c) * H_out + oh) * W_out + ow;
+            outputData[outIdx] = maxVal;
+            argmax[outIdx] = maxIdx;
+          }
+        }
+      }
+    }
+    this.argmax_data = argmax;
+    const outShape = is4d ? [N, C, H_out, W_out] : [C, H_out, W_out];
+    return new Tensor(outputData, { requires_grad: rg }, { operation: rg ? this : null, shape: outShape });
+  }
+  _backward(dz) {
+    const [input] = this.saved_tensors;
+    const [inputFn] = this.next_functions;
+    const gradData = new Array(input.dataLength()).fill(0);
+    const dzData = dz.data;
+    for (let i = 0; i < dzData.length; i++) {
+      if (this.argmax_data[i] >= 0) {
+        gradData[this.argmax_data[i]] += dzData[i];
+      }
+    }
+    inputFn.backward(new Tensor(gradData, {}, { shape: [...input.shape] }));
+  }
+}
+registerOperation("max_pool2d", MaxPool2dOp);
+class NLLLossOp extends TorchFunction {
+  N;
+  C;
+  reduction;
+  _forward(input, target, reduction = "mean") {
+    this.reduction = reduction;
+    const rg = resultRequiresGrad(input);
+    if (rg) {
+      this.saved_tensors = [input, target];
+    }
+    this.next_functions.push(input.grad_fn ? input.grad_fn : nullOp);
+    const N = input.shape[0];
+    const C = input.shape[1];
+    this.N = N;
+    this.C = C;
+    const inputData = input.data;
+    const targetData = target.data;
+    const perSampleLoss = new Array(N);
+    for (let i = 0; i < N; i++) {
+      const t = Math.round(targetData[i]);
+      perSampleLoss[i] = -inputData[i * C + t];
+    }
+    let lossData;
+    let resultShape;
+    if (reduction === "none") {
+      lossData = perSampleLoss;
+      resultShape = [N];
+    } else if (reduction === "sum") {
+      lossData = [perSampleLoss.reduce((a, b) => a + b, 0)];
+      resultShape = [];
+    } else {
+      lossData = [perSampleLoss.reduce((a, b) => a + b, 0) / N];
+      resultShape = [];
+    }
+    return new Tensor(lossData, { requires_grad: rg }, { operation: rg ? this : null, shape: resultShape });
+  }
+  _backward(dz) {
+    const [input, target] = this.saved_tensors;
+    const [inputFn] = this.next_functions;
+    const N = this.N;
+    const C = this.C;
+    const reduction = this.reduction;
+    const targetData = target.data;
+    let dzData;
+    if (typeof dz === "number") {
+      dzData = new Array(reduction === "none" ? N : 1).fill(dz);
+    } else {
+      dzData = [...dz.data];
+    }
+    const gradData = new Array(N * C).fill(0);
+    for (let i = 0; i < N; i++) {
+      const t = Math.round(targetData[i]);
+      const dzVal = reduction === "none" ? dzData[i] : dzData[0];
+      const scale = reduction === "mean" ? dzVal / N : dzVal;
+      gradData[i * C + t] = -scale;
+    }
+    inputFn.backward(new Tensor(gradData, {}, { shape: [N, C] }));
+  }
+}
+registerOperation("nll_loss", NLLLossOp);
+class Parameter extends Tensor {
+  constructor(data, options = {
+    requires_grad: true
+  }, internal_options = {}) {
+    if (data instanceof Tensor) {
+      super(data.data, { requires_grad: options.requires_grad }, { shape: data.shape });
+    } else {
+      super(data, options, internal_options);
+    }
+  }
+}
+const parameter = /* @__PURE__ */ Object.freeze(/* @__PURE__ */ Object.defineProperty({
+  __proto__: null,
+  Parameter
+}, Symbol.toStringTag, { value: "Module" }));
+class Module {
+  _modules;
+  _parameters;
+  training = true;
+  constructor() {
+    this._parameters = {};
+    this._modules = {};
+  }
+  register_parameter(parameter_name, parameter2) {
+    this._parameters[parameter_name] = parameter2;
+  }
+  register_module(module_name, module2) {
+    this._modules[module_name] = module2;
+  }
+  register(name, value) {
+    if (value instanceof Parameter) {
+      this.register_parameter(name, value);
+    } else {
+      this.register_module(name, value);
+    }
+  }
+  /**
+   * Entry point for running the module. Equivalent to `model(x)` in Python.
+   * In the future, this is where forward hooks will be triggered.
+   * Call `forward()` directly to bypass hooks.
+   */
+  call(...args) {
+    return this.forward(...args);
+  }
+  train(mode = true) {
+    this.training = mode;
+    for (const module2 of Object.values(this._modules)) {
+      module2.train(mode);
+    }
+    return this;
+  }
+  eval() {
+    return this.train(false);
+  }
+  parameters() {
+    let params = Object.values(this._parameters);
+    for (const module2 of Object.values(this._modules)) {
+      params = params.concat(module2.parameters());
+    }
+    return params;
+  }
+  named_parameters(prefix = "") {
+    const result = [];
+    for (const [name, param] of Object.entries(this._parameters)) {
+      const fullName = prefix ? `${prefix}.${name}` : name;
+      result.push([fullName, param]);
+    }
+    for (const [name, module2] of Object.entries(this._modules)) {
+      const fullName = prefix ? `${prefix}.${name}` : name;
+      result.push(...module2.named_parameters(fullName));
+    }
+    return result;
+  }
+}
+class Sequential extends Module {
+  _modulesArr;
+  constructor(...modules) {
+    super();
+    this._modulesArr = modules;
+    for (let i = 0; i < modules.length; i++) {
+      this.register(i.toString(), modules[i]);
+    }
+  }
+  append(module2) {
+    this.register(this._modulesArr.length.toString(), module2);
+    this._modulesArr.push(module2);
+    return this;
+  }
+  extend(sequential) {
+    for (const module2 of sequential._modulesArr) {
+      this.append(module2);
+    }
+    return this;
+  }
+  insert(index2, module2) {
+    this._modulesArr.splice(index2, 0, module2);
+    for (let i = index2; i < this._modulesArr.length; i++) {
+      this.register(i.toString(), this._modulesArr[i]);
+    }
+    return this;
+  }
+  forward(input) {
+    let x = input;
+    for (const module2 of this._modulesArr) {
+      x = module2.call(x);
+    }
+    return x;
+  }
+}
+function applyReduction(loss, reduction) {
+  if (reduction === "mean") return loss.mean();
+  if (reduction === "sum") return loss.sum();
+  return loss;
+}
+class Loss extends Module {
+}
+class MSELoss extends Loss {
+  reduction;
+  constructor(reduction = "mean") {
+    super();
+    this.reduction = reduction;
+  }
+  forward(input, target) {
+    const unreduced = input.sub(target).pow(2);
+    return applyReduction(unreduced, this.reduction);
+  }
+}
+class L1Loss extends Loss {
+  reduction;
+  constructor(reduction = "mean") {
+    super();
+    this.reduction = reduction;
+  }
+  forward(input, target) {
+    const unreduced = input.sub(target).abs();
+    return applyReduction(unreduced, this.reduction);
+  }
+}
+class BCELoss extends Loss {
+  weight;
+  reduction;
+  constructor(weight = null, reduction = "mean") {
+    super();
+    this.weight = weight;
+    this.reduction = reduction;
+  }
+  forward(input, target) {
+    const left = target.mul(input.log());
+    const right = target.neg().add(1).mul(input.neg().add(1).log());
+    let unreduced = left.add(right).neg();
+    if (this.weight) {
+      unreduced = unreduced.mul(this.weight);
+    }
+    return applyReduction(unreduced, this.reduction);
+  }
+}
+class CrossEntropyLoss extends Loss {
+  reduction;
+  constructor(reduction = "mean") {
+    super();
+    this.reduction = reduction;
+  }
+  forward(input, target) {
+    const op = createOperation("cross_entropy_loss");
+    return op.forward(input, target, this.reduction);
+  }
+}
+class NLLLoss extends Loss {
+  reduction;
+  constructor(reduction = "mean") {
+    super();
+    this.reduction = reduction;
+  }
+  forward(input, target) {
+    const op = createOperation("nll_loss");
+    return op.forward(input, target, this.reduction);
+  }
+}
+function generate_function(opname) {
+  return (...args) => {
+    const operation = createOperation(opname);
+    return operation.forward(...args);
+  };
+}
+function generate_unary_function(opname) {
+  return (a) => {
+    if (typeof a == "number") {
+      a = new Tensor(a);
+    }
+    const operation = createOperation(opname);
+    return operation.forward(a);
+  };
+}
+const relu = generate_unary_function("relu");
+const sigmoid = generate_unary_function("sigmoid");
+const tanh = generate_unary_function("tanh");
+const leaky_relu = generate_function("leaky_relu");
+const conv1d = generate_function("conv1d");
+const conv2d = generate_function("conv2d");
+const conv3d = generate_function("conv3d");
+const cross_entropy = generate_function("cross_entropy_loss");
+const nll_loss = generate_function("nll_loss");
+const max_pool2d = generate_function("max_pool2d");
+const functional = /* @__PURE__ */ Object.freeze(/* @__PURE__ */ Object.defineProperty({
+  __proto__: null,
+  conv1d,
+  conv2d,
+  conv3d,
+  cross_entropy,
+  leaky_relu,
+  max_pool2d,
+  nll_loss,
+  relu,
+  sigmoid,
+  tanh
+}, Symbol.toStringTag, { value: "Module" }));
+class Linear extends Module {
+  weight;
+  bias;
+  constructor(in_features, out_features, bias = true) {
+    super();
+    const k = Math.sqrt(1 / in_features);
+    this.weight = new Parameter(
+      rand([out_features, in_features]).mul(2 * k).sub(k)
+    );
+    this.register("weight", this.weight);
+    if (bias) {
+      this.bias = new Parameter(
+        rand([out_features]).mul(2 * k).sub(k)
+      );
+      this.register("bias", this.bias);
+    } else {
+      this.bias = null;
+    }
+  }
+  forward(input) {
+    const out = input.matmul(this.weight.transpose(0, 1));
+    return this.bias ? out.add(this.bias) : out;
+  }
+}
+class ReLU extends Module {
+  constructor() {
+    super();
+  }
+  forward(input) {
+    return relu(input);
+  }
+}
+class Sigmoid extends Module {
+  constructor() {
+    super();
+  }
+  forward(input) {
+    return sigmoid(input);
+  }
+}
+class Tanh extends Module {
+  constructor() {
+    super();
+  }
+  forward(input) {
+    return tanh(input);
+  }
+}
+class _ConvNd extends Module {
+  weight;
+  bias;
+  in_channels;
+  out_channels;
+  kernel_size;
+  stride;
+  padding;
+  dilation;
+  groups;
+  constructor(in_channels, out_channels, kernel_size, stride, padding, dilation, groups, bias, dims) {
+    super();
+    this.in_channels = in_channels;
+    this.out_channels = out_channels;
+    this.kernel_size = kernel_size;
+    this.stride = stride;
+    this.padding = padding;
+    this.dilation = dilation;
+    this.groups = groups;
+    if (in_channels % groups !== 0) {
+      throw new Error("in_channels must be divisible by groups");
+    }
+    if (out_channels % groups !== 0) {
+      throw new Error("out_channels must be divisible by groups");
+    }
+    const kernel_arr = typeof kernel_size === "number" ? new Array(dims).fill(kernel_size) : kernel_size;
+    const kernel_vol = kernel_arr.reduce((a, b) => a * b, 1);
+    const k = Math.sqrt(groups / (in_channels * kernel_vol));
+    this.weight = new Parameter(
+      rand([out_channels, in_channels / groups, ...kernel_arr]).mul(2 * k).sub(k)
+    );
+    this.register("weight", this.weight);
+    if (bias) {
+      this.bias = new Parameter(
+        rand([out_channels]).mul(2 * k).sub(k)
+      );
+      this.register("bias", this.bias);
+    } else {
+      this.bias = null;
+    }
+  }
+}
+class Conv1d extends _ConvNd {
+  constructor(in_channels, out_channels, kernel_size, stride = 1, padding = 0, dilation = 1, groups = 1, bias = true) {
+    super(in_channels, out_channels, kernel_size, stride, padding, dilation, groups, bias, 1);
+  }
+  forward(input) {
+    return conv1d(
+      input,
+      this.weight,
+      this.bias,
+      this.stride,
+      this.padding,
+      this.dilation,
+      this.groups
+    );
+  }
+}
+class Conv2d extends _ConvNd {
+  constructor(in_channels, out_channels, kernel_size, stride = 1, padding = 0, dilation = 1, groups = 1, bias = true) {
+    super(in_channels, out_channels, kernel_size, stride, padding, dilation, groups, bias, 2);
+  }
+  forward(input) {
+    return conv2d(
+      input,
+      this.weight,
+      this.bias,
+      this.stride,
+      this.padding,
+      this.dilation,
+      this.groups
+    );
+  }
+}
+class LeakyReLU extends Module {
+  negative_slope;
+  constructor(negative_slope = 0.01) {
+    super();
+    this.negative_slope = negative_slope;
+  }
+  forward(input) {
+    return leaky_relu(input, this.negative_slope);
+  }
+}
+class MaxPool2d extends Module {
+  kernel_size;
+  stride;
+  padding;
+  constructor(kernel_size, stride, padding = 0) {
+    super();
+    this.kernel_size = kernel_size;
+    this.stride = stride;
+    this.padding = padding;
+  }
+  forward(input) {
+    return max_pool2d(input, this.kernel_size, this.stride, this.padding);
+  }
+}
+class Dropout extends Module {
+  p;
+  constructor(p = 0.5) {
+    super();
+    this.p = p;
+  }
+  forward(input) {
+    if (!this.training || this.p === 0) {
+      return input;
+    }
+    if (this.p === 1) {
+      return input.mul(0);
+    }
+    const scale = 1 / (1 - this.p);
+    const prng = getRng();
+    const maskData = input.toFlatArray().map(() => prng() > this.p ? scale : 0);
+    const mask = new Tensor(maskData, {}, { shape: [...input.shape] });
+    return input.mul(mask);
+  }
+}
+class Softmax2 extends Module {
+  dim;
+  constructor(dim) {
+    super();
+    this.dim = dim;
+  }
+  forward(input) {
+    return softmax(input, this.dim);
+  }
+}
+class Flatten2 extends Module {
+  start_dim;
+  end_dim;
+  constructor(start_dim = 1, end_dim = -1) {
+    super();
+    this.start_dim = start_dim;
+    this.end_dim = end_dim;
+  }
+  forward(input) {
+    return input.flatten(this.start_dim, this.end_dim);
+  }
+}
+class Conv3d extends _ConvNd {
+  constructor(in_channels, out_channels, kernel_size, stride = 1, padding = 0, dilation = 1, groups = 1, bias = true) {
+    super(in_channels, out_channels, kernel_size, stride, padding, dilation, groups, bias, 3);
+  }
+  forward(input) {
+    return conv3d(
+      input,
+      this.weight,
+      this.bias,
+      this.stride,
+      this.padding,
+      this.dilation,
+      this.groups
+    );
+  }
+}
+const index$1 = /* @__PURE__ */ Object.freeze(/* @__PURE__ */ Object.defineProperty({
+  __proto__: null,
+  BCELoss,
+  Conv1d,
+  Conv2d,
+  Conv3d,
+  CrossEntropyLoss,
+  Dropout,
+  Flatten: Flatten2,
+  L1Loss,
+  LeakyReLU,
+  Linear,
+  MSELoss,
+  MaxPool2d,
+  Module,
+  NLLLoss,
+  Parameter,
+  ReLU,
+  Sequential,
+  Sigmoid,
+  Softmax: Softmax2,
+  Tanh,
+  functional,
+  parameter
+}, Symbol.toStringTag, { value: "Module" }));
+class Optimizer {
+  params;
+  defaults;
+  constructor(params, defaults) {
+    this.params = params;
+    this.defaults = defaults;
+  }
+  zero_grad() {
+    for (const param of this.params) {
+      param.grad = null;
+    }
+  }
+}
+class Adagrad extends Optimizer {
+  state = /* @__PURE__ */ new Map();
+  lr;
+  lr_decay;
+  weight_decay;
+  eps;
+  step_count = 0;
+  constructor(params, lr = 0.01, lr_decay = 0, weight_decay = 0, eps = 1e-10) {
+    super(params, {});
+    this.lr = lr;
+    this.lr_decay = lr_decay;
+    this.weight_decay = weight_decay;
+    this.eps = eps;
+  }
+  step() {
+    this.step_count += 1;
+    const clr = this.lr / (1 + (this.step_count - 1) * this.lr_decay);
+    for (const param of this.params) {
+      let grad = param.grad;
+      if (grad === null) continue;
+      if (this.weight_decay !== 0) {
+        grad = grad.add(param.mul(this.weight_decay));
+      }
+      if (!this.state.has(param)) {
+        this.state.set(param, { sum: zeros_like(param) });
+      }
+      const state = this.state.get(param);
+      state.sum = state.sum.add(grad.mul(grad));
+      const update = grad.div(state.sum.sqrt().add(this.eps)).mul(clr);
+      param.data = param.sub(update).data;
+    }
+  }
+}
+class SGD extends Optimizer {
+  state = /* @__PURE__ */ new Map();
+  lr;
+  momentum;
+  dampening;
+  weight_decay;
+  nesterov;
+  maximize;
+  constructor(params, lr = 1e-3, momentum = 0, dampening = 0, weight_decay = 0, nesterov = false, maximize = false) {
+    super(params, {});
+    this.lr = lr;
+    this.momentum = momentum;
+    this.dampening = dampening;
+    this.weight_decay = weight_decay;
+    this.nesterov = nesterov;
+    this.maximize = maximize;
+  }
+  step() {
+    for (const param of this.params) {
+      if (param.grad === null) continue;
+      let g = this.maximize ? param.grad.mul(-1) : param.grad;
+      if (this.weight_decay !== 0) {
+        g = g.add(param.mul(this.weight_decay));
+      }
+      if (this.momentum !== 0) {
+        if (this.state.has(param)) {
+          let buf2 = this.state.get(param).velocity;
+          buf2 = buf2.mul(this.momentum);
+          buf2 = buf2.add(g.mul(1 - this.dampening));
+          this.state.set(param, { velocity: buf2 });
+        } else {
+          this.state.set(param, { velocity: g });
+        }
+        const buf = this.state.get(param).velocity;
+        if (this.nesterov) {
+          g = g.add(buf.mul(this.momentum));
+        } else {
+          g = buf;
+        }
+        this.state.set(param, { velocity: buf });
+      }
+      const newParam = param.sub(g.mul(this.lr));
+      param.data = newParam.data;
+    }
+  }
+}
+class Adam extends Optimizer {
+  state = /* @__PURE__ */ new Map();
+  step_count = 0;
+  lr;
+  beta1;
+  beta2;
+  eps;
+  weight_decay;
+  amsgrad;
+  maximize;
+  constructor(params, lr = 1e-3, betas = [0.9, 0.999], eps = 1e-8, weight_decay = 0, amsgrad = false, maximize = false) {
+    super(params, {});
+    this.lr = lr;
+    this.beta1 = betas[0];
+    this.beta2 = betas[1];
+    this.eps = eps;
+    this.weight_decay = weight_decay;
+    this.amsgrad = amsgrad;
+    this.maximize = maximize;
+  }
+  step() {
+    this.step_count += 1;
+    for (const param of this.params) {
+      if (param.grad === null) continue;
+      let grad = this.maximize ? param.grad.mul(-1) : param.grad;
+      if (this.weight_decay !== 0) {
+        grad = grad.add(param.mul(this.weight_decay));
+      }
+      if (!this.state.has(param)) {
+        this.state.set(param, {
+          m: zeros_like(param),
+          v: zeros_like(param),
+          vmax: zeros_like(param)
+        });
+      }
+      const state = this.state.get(param);
+      state.m = state.m.mul(this.beta1).add(grad.mul(1 - this.beta1));
+      state.v = state.v.mul(this.beta2).add(grad.mul(grad).mul(1 - this.beta2));
+      const biasCorrection1 = 1 - Math.pow(this.beta1, this.step_count);
+      const biasCorrection2 = 1 - Math.pow(this.beta2, this.step_count);
+      let vhat;
+      const mhat = state.m.div(biasCorrection1);
+      if (this.amsgrad) {
+        state.vmax = state.vmax.maximum(state.v);
+        vhat = state.vmax.div(biasCorrection2);
+      } else {
+        vhat = state.v.div(biasCorrection2);
+      }
+      const update = mhat.div(vhat.sqrt().add(this.eps)).mul(this.lr);
+      const newParam = param.sub(update);
+      param.data = newParam.data;
+    }
+  }
+}
+const index = /* @__PURE__ */ Object.freeze(/* @__PURE__ */ Object.defineProperty({
+  __proto__: null,
+  Adagrad,
+  Adam,
+  Optimizer,
+  SGD
+}, Symbol.toStringTag, { value: "Module" }));
+const _atenMap = {
+  "add": "aten.add.Tensor",
+  "sub": "aten.sub.Tensor",
+  "mul": "aten.mul.Tensor",
+  "div": "aten.div.Tensor",
+  "pow": "aten.pow.Tensor_Tensor",
+  "powint": "aten.pow.Tensor_Scalar",
+  "fmod": "aten.fmod.Tensor",
+  "maximum": "aten.maximum.default",
+  "minimum": "aten.minimum.default",
+  "log": "aten.log.default",
+  "sqrt": "aten.sqrt.default",
+  "exp": "aten.exp.default",
+  "square": "aten.square.default",
+  "abs": "aten.abs.default",
+  "sign": "aten.sign.default",
+  "neg": "aten.neg.default",
+  "reciprocal": "aten.reciprocal.default",
+  "nan_to_num": "aten.nan_to_num.default",
+  "reshape": "aten.reshape.default",
+  "flatten": "aten.flatten.using_ints",
+  "squeeze": "aten.squeeze.dim",
+  "unsqueeze": "aten.unsqueeze.default",
+  "expand": "aten.expand.default",
+  "sin": "aten.sin.default",
+  "cos": "aten.cos.default",
+  "tan": "aten.tan.default",
+  "tanh": "aten.tanh.default",
+  "sum": "aten.sum.default",
+  "mean": "aten.mean.default",
+  "min": "aten.min.default",
+  "max": "aten.max.default",
+  "transpose": "aten.transpose.int",
+  "matmul": "aten.matmul.default",
+  "relu": "aten.relu.default",
+  "sigmoid": "aten.sigmoid.default",
+  "lt": "aten.lt.Tensor",
+  "gt": "aten.gt.Tensor",
+  "le": "aten.le.Tensor",
+  "ge": "aten.ge.Tensor",
+  "eq": "aten.eq.Tensor",
+  "ne": "aten.ne.Tensor",
+  "conv1d": "aten.conv1d.default",
+  "conv2d": "aten.conv2d.default",
+  "conv3d": "aten.conv3d.default",
+  "linear": "aten.linear.default",
+  "cross_entropy_loss": "aten.cross_entropy_loss.default",
+  "nll_loss": "aten.nll_loss_forward.default",
+  "cat": "aten.cat.default",
+  "softmax": "aten._softmax.default",
+  "clamp": "aten.clamp.default",
+  "leaky_relu": "aten.leaky_relu.default",
+  "max_pool2d": "aten.max_pool2d.default"
+};
+function toAtenTarget(opName) {
+  return _atenMap[opName] || `aten.${opName}.default`;
+}
+class NameGenerator {
+  counts = /* @__PURE__ */ new Map();
+  generate(baseName) {
+    const count = this.counts.get(baseName) || 0;
+    this.counts.set(baseName, count + 1);
+    return count === 0 ? baseName : `${baseName}_${count}`;
+  }
+}
+class ExportedProgram {
+  constructor(graph, graph_signature, parameters) {
+    this.graph = graph;
+    this.graph_signature = graph_signature;
+    this.parameters = parameters;
+  }
+  graph;
+  graph_signature;
+  parameters;
+  toString() {
+    const lines = ["ExportedProgram:"];
+    const inputArgs = this.graph.filter((n) => n.op === "placeholder").map((n) => {
+      const shape = n.val_shape ? JSON.stringify(n.val_shape) : "?";
+      return `${n.name}: "${shape}"`;
+    }).join(", ");
+    lines.push(`    class GraphModule(torch.nn.Module):`);
+    lines.push(`        def forward(self, ${inputArgs}):`);
+    for (const node of this.graph) {
+      if (node.op === "call_function") {
+        const args = node.args.join(", ");
+        lines.push(`            ${node.name} = ${node.target}(${args})`);
+      } else if (node.op === "output") {
+        lines.push(`            return (${node.args.join(", ")},)`);
+      }
+    }
+    lines.push("");
+    lines.push("Graph signature:");
+    lines.push("    # inputs");
+    for (const spec of this.graph_signature.input_specs) {
+      const target = spec.target ? ` target='${spec.target}'` : "";
+      lines.push(`    ${spec.name}: ${spec.kind}${target}`);
+    }
+    lines.push("    # outputs");
+    for (const spec of this.graph_signature.output_specs) {
+      lines.push(`    ${spec.name}: ${spec.kind}`);
+    }
+    return lines.join("\n");
+  }
+}
+function export_(module2, sampleInputs) {
+  const graph = [];
+  const nameGen = new NameGenerator();
+  const tensorIdToName = /* @__PURE__ */ new Map();
+  const namedParams = module2.named_parameters();
+  const paramTensorIds = /* @__PURE__ */ new Set();
+  const inputSpecs = [];
+  for (const [paramPath, param] of namedParams) {
+    const placeholderName = "p_" + paramPath.replace(/\./g, "_");
+    const nodeName = nameGen.generate(placeholderName);
+    tensorIdToName.set(param.id, nodeName);
+    paramTensorIds.add(param.id);
+    graph.push({
+      op: "placeholder",
+      name: nodeName,
+      target: nodeName,
+      args: [],
+      val_shape: param.shape
+    });
+    inputSpecs.push({
+      kind: "PARAMETER",
+      name: nodeName,
+      target: paramPath
+    });
+  }
+  for (let i = 0; i < sampleInputs.length; i++) {
+    const baseName = "input";
+    const nodeName = nameGen.generate(baseName);
+    tensorIdToName.set(sampleInputs[i].id, nodeName);
+    graph.push({
+      op: "placeholder",
+      name: nodeName,
+      target: nodeName,
+      args: [],
+      val_shape: sampleInputs[i].shape
+    });
+    inputSpecs.push({
+      kind: "USER_INPUT",
+      name: nodeName
+    });
+  }
+  const handler = (e) => {
+    const { operation, args, result } = e.detail;
+    const opName = operation.opName;
+    if (!opName) return;
+    const nodeArgs = [];
+    for (const arg of args) {
+      if (arg instanceof Tensor) {
+        const name = tensorIdToName.get(arg.id);
+        if (name) {
+          nodeArgs.push(name);
+        }
+      }
+    }
+    const nodeName = nameGen.generate(opName);
+    tensorIdToName.set(result.id, nodeName);
+    graph.push({
+      op: "call_function",
+      name: nodeName,
+      target: toAtenTarget(opName),
+      args: nodeArgs,
+      val_shape: result.shape
+    });
+  };
+  eventBus.addEventListener(
+    events.OPERATION_AFTER_FORWARD,
+    handler
+  );
+  let output;
+  try {
+    output = no_grad(() => module2.forward(...sampleInputs));
+  } finally {
+    eventBus.removeEventListener(
+      events.OPERATION_AFTER_FORWARD,
+      handler
+    );
+  }
+  const outputName = tensorIdToName.get(output.id) || "output";
+  graph.push({
+    op: "output",
+    name: "output",
+    target: "output",
+    args: [outputName]
+  });
+  const outputSpecs = [{
+    kind: "USER_OUTPUT",
+    name: outputName
+  }];
+  const parameters = /* @__PURE__ */ new Map();
+  for (const [paramPath, param] of namedParams) {
+    parameters.set(paramPath, {
+      data: [...param.data],
+      shape: [...param.shape]
+    });
+  }
+  return new ExportedProgram(
+    graph,
+    { input_specs: inputSpecs, output_specs: outputSpecs },
+    parameters
+  );
+}
+function is_tensor(obj) {
+  return obj instanceof Tensor;
+}
+function is_nonzero(input) {
+  if (input.numel() !== 1) {
+    throw new Error(
+      `Boolean value of Tensor with more than one element is ambiguous`
+    );
+  }
+  return input.item() !== 0;
+}
+exports.AccumulateGrad = AccumulateGrad;
+exports.ExportedProgram = ExportedProgram;
+exports.FloatTensor = FloatTensor;
+exports.LongTensor = LongTensor;
+exports.Max = Max;
+exports.Mean = Mean;
+exports.Min = Min;
+exports.Sum = Sum;
+exports.Tensor = Tensor;
+exports.TorchFunction = TorchFunction;
+exports.__left_index__ = __left_index__;
+exports.__right_index__ = __right_index__;
+exports.abs = abs;
+exports.add = add;
+exports.allclose = allclose;
+exports.arange = arange;
+exports.cat = cat;
+exports.clamp = clamp;
+exports.clip = clip;
+exports.concat = concat;
+exports.concatenate = concatenate;
+exports.conv1d = conv1d;
+exports.conv2d = conv2d;
+exports.conv3d = conv3d;
+exports.cos = cos;
+exports.cross_entropy = cross_entropy;
+exports.disable_no_grad = disable_no_grad;
+exports.div = div;
+exports.empty = empty;
+exports.empty_like = empty_like;
+exports.enable_no_grad = enable_no_grad;
+exports.eq = eq;
+exports.eventBus = eventBus;
+exports.events = events;
+exports.exp = exp;
+exports.expand = expand;
+exports.export_ = export_;
+exports.flatten = flatten;
+exports.fmod = fmod;
+exports.full = full;
+exports.full_like = full_like;
+exports.ge = ge;
+exports.gt = gt;
+exports.is_grad_enabled = is_grad_enabled;
+exports.is_nonzero = is_nonzero;
+exports.is_tensor = is_tensor;
+exports.le = le;
+exports.leaky_relu = leaky_relu;
+exports.linspace = linspace;
+exports.log = log;
+exports.lt = lt;
+exports.manual_seed = manual_seed;
+exports.matmul = matmul;
+exports.max = max;
+exports.max_pool2d = max_pool2d;
+exports.maximum = maximum;
+exports.mean = mean;
+exports.min = min;
+exports.minimum = minimum;
+exports.mul = mul;
+exports.nan_to_num = nan_to_num;
+exports.ne = ne;
+exports.neg = neg;
+exports.nll_loss = nll_loss;
+exports.nn = index$1;
+exports.no_grad = no_grad;
+exports.numel = numel;
+exports.ones = ones;
+exports.ones_like = ones_like;
+exports.optim = index;
+exports.pow = pow;
+exports.rand = rand;
+exports.rand_like = rand_like;
+exports.randint = randint;
+exports.randint_like = randint_like;
+exports.randn = randn;
+exports.randn_like = randn_like;
+exports.randperm = randperm;
+exports.reciprocal = reciprocal;
+exports.relu = relu;
+exports.reshape = reshape;
+exports.seed = seed;
+exports.sigmoid = sigmoid;
+exports.sign = sign;
+exports.sin = sin;
+exports.softmax = softmax;
+exports.sqrt = sqrt;
+exports.square = square;
+exports.squeeze = squeeze;
+exports.stack = stack;
+exports.sub = sub;
+exports.sum = sum;
+exports.tan = tan;
+exports.tanh = tanh;
+exports.tensor = tensor;
+exports.transpose = transpose;
+exports.unsqueeze = unsqueeze;
+exports.zeros = zeros;
+exports.zeros_like = zeros_like;
+//# sourceMappingURL=torch.node.cjs.map
